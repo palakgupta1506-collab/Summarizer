@@ -1,0 +1,1 @@
+"""Academic discovery provider adapters."""

@@ -1,46 +1,61 @@
 # Architecture and development plan
 
-## Request flow
+## Current request flow
 
-The browser will call FastAPI REST endpoints. FastAPI will coordinate provider adapters and processing services, while persistence and retrieval stay behind repository/search interfaces. A question-answer request will retrieve page-aware passages first; a model may only synthesize from those passages. The response schema will carry claim text, passage identifiers, paper metadata, source URLs, and verification status so the UI can render citations and paper-level findings separately from collection-level synthesis.
+The browser calls versioned FastAPI routes. The search route passes a query to a provider-neutral service, which invokes each configured adapter. OpenAlex JSON and arXiv Atom entries are converted into the same `Paper` model before results reach the UI. A local JSON repository stores saved records and writes replacements atomically. Uploaded PDFs use content-hash storage names and are removed when the corresponding paper leaves the library.
 
-## Proposed backend modules
+```text
+Next.js UI
+   | REST
+FastAPI routes
+   |             \
+Search service    Paper library interface
+ |          |          |
+OpenAlex   arXiv     JSON repository now
+                       PostgreSQL later
+```
+
+## Backend modules
 
 ```text
 backend/app/
-  api/v1/              HTTP routes and request/response schemas
-  providers/           OpenAlex, arXiv, Crossref, optional Unpaywall
-  ingestion/           PDF validation, PyMuPDF extraction, sectioning
-  retrieval/           PostgreSQL full-text and pgvector hybrid ranking
-  evidence/            answer orchestration, citation validation, abstention
-  repositories/        persistence interfaces and PostgreSQL implementation
+  api/papers.py        versioned search, library, upload, and PDF routes
+  providers/base.py    provider protocol and error type
+  providers/openalex.py
+  providers/arxiv.py
+  providers/search.py  fan-out, duplicate merging, provider error reporting
+  models.py            normalized paper and response schemas
+  library.py           repository boundary and JSON implementation
 ```
 
-The initial health route is under `/api/v1`. Later routes should preserve that version prefix. Provider-specific records should be normalized at the adapter boundary. Extracted passages should retain page index, extracted section, and source document identity; page values are recorded only when extraction actually provides them.
+The provider protocol lets Crossref or Unpaywall be added without changing response models or frontend components. Search uses synchronous HTTPX clients in FastAPI worker threads; the providers do not share API-specific assumptions. OpenAlex accepts an optional `OPENALEX_API_KEY` environment variable. arXiv uses its public Atom API. HTTP calls have a timeout.
+
+## Search behavior and data boundaries
+
+- DOI is the preferred deduplication key. If DOI is unavailable, normalized title and year are used. Merged records preserve the provider list and prefer the record that identifies a full-text location. Exact PDF uploads are deduplicated by content hash; matching filenames alone are not enough to merge separate uploads.
+- A failure from one provider does not hide results from another. The response includes per-provider errors; if every provider fails, the API returns 502. Successful zero-result searches return an empty list.
+- Missing metadata remains missing. The UI labels unavailable fields and displays only source-provided values.
+- `full_text_available` records provider open-access/PDF metadata. It does not mean the application has downloaded or extracted full text. Uploaded files are labeled as uploaded, with extraction deferred to the next milestone.
+- The local JSON repository is a single-workspace development implementation. Its API boundary is intended to be replaced by PostgreSQL for shared/multi-user use.
+- Uploads are limited to 25 MB, checked for `.pdf` extension, media type, and `%PDF-` signature, and stored with random names. The visible title for an upload comes from its filename; author, abstract, DOI, and extracted paper text remain empty until a later processing phase.
+
+## Tests
+
+Provider tests use HTTPX `MockTransport` with controlled OpenAlex JSON and arXiv Atom responses. They cover metadata normalization, abstract reconstruction, direct PDF status, duplicates, partial failures, and no-result/total-failure behavior. Library tests use temporary storage for add, duplicate add, reload, removal, and upload validation. No automated test depends on live research services.
 
 ## Phases
 
-1. Foundation and service health.
-2. Multi-provider paper discovery and normalized collection records.
-3. Upload, PDF extraction, page-aware passages, and abstract/full-text labels.
-4. PostgreSQL persistence and hybrid lexical/semantic retrieval.
-5. Retrieved-evidence-only answers, citations, verification labels, and abstention.
-6. Study comparison, disagreement visibility, and transparent evidence assessment.
-7. Background processing, deployment, and optional advanced research workflows.
-
-## Accuracy boundaries
-
-- A search result is not evidence for a claim until the cited source passage is retrieved and shown.
-- Abstract-based analysis and full-text analysis must be labeled distinctly.
-- A generated answer must not create a citation from model text. Citation metadata comes from stored source records.
-- Verification labels describe support in the retrieved text; they do not establish scientific truth.
-- Conflicting findings and method differences should remain visible. Correlation, experimental findings, and causal language must not be conflated.
-- When retrieval yields no adequate passages, return a specific insufficient-evidence answer.
+1. **Complete:** frontend foundation and API health check.
+2. **Complete:** OpenAlex/arXiv discovery, source-linked normalized records, deduplication, local library, manual PDF storage.
+3. PyMuPDF extraction, section/page-aware passages, and explicit abstract-only/full-text analysis.
+4. PostgreSQL persistence, full-text search, embeddings, and hybrid retrieval.
+5. Retrieved-evidence-only answer generation, citation validation, verification labels, and abstention.
+6. Study comparisons, visible disagreement, and transparent evidence strength.
+7. Background processing, deployment, and advanced research workflows.
 
 ## Risks and limitations
 
-- Provider coverage, metadata quality, IDs, API quotas, and open-access availability vary.
-- PDF columns, tables, footnotes, and scanned documents can produce extraction errors; extraction quality needs inspection and later evaluation.
-- Hybrid retrieval improves recall but cannot guarantee completeness. Missed studies can bias a synthesis.
-- Evidence classification is context-sensitive and requires labeled evaluation; a model score should not be presented as proof.
-- Database and model services are intentionally absent from the first milestone, so the starter UI reports readiness without suggesting papers have been processed.
+- Provider coverage, metadata quality, rate limits, and open access vary. OpenAlex now expects an API key for routine use; anonymous access is only suitable for limited testing. Configure a key through an environment variable, never source code.
+- Full-text metadata is not proof that a given URL is currently reachable. The UI exposes original links and does not state that papers have been parsed.
+- Local JSON storage is not a multi-user database and can lose updates if multiple application processes write simultaneously. PostgreSQL is required before concurrent deployment.
+- PDF signatures reject common non-PDF files but do not validate every structural aspect of the PDF. PyMuPDF ingestion will add deeper parsing and error handling in the next milestone.

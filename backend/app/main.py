@@ -6,6 +6,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from app.api.papers import router as papers_router
+
 app = FastAPI(
     title="Research Paper Summarizer API",
     description="Evidence-first research discovery and synthesis API.",
@@ -17,7 +19,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in allowed_origins.split(",")],
     allow_credentials=True,
-    allow_methods=["GET"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -32,3 +34,6 @@ class HealthResponse(BaseModel):
 def health_check() -> HealthResponse:
     """Report that the API process is ready to receive requests."""
     return HealthResponse(status="ok", service="research-summarizer-api", version="0.1.0")
+
+
+app.include_router(papers_router, prefix="/api/v1")
