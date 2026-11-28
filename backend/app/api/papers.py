@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from app.documents import PDFProcessingError
 from app.library import PaperLibrary
 from app.embeddings import OpenAIEmbeddingProvider
+from app.evaluation import OpenAIClaimEvidenceEvaluator
 from app.models import LibraryResponse, Paper, PassageListResponse, PassageSearchResponse, PassageView, SearchResponse
 from app.passages import JSONPassageRepository, PassageRepository, PostgresPassageRepository
 from app.providers.arxiv import ArxivProvider
@@ -21,6 +22,11 @@ from app.providers.openalex import OpenAlexProvider
 from app.providers.search import PaperSearchService, SearchUnavailable
 from app.processing import PDFDocumentProcessor
 from app.qa import AnswerProviderError, AnswerResponse, EvidenceAnswerService, OpenAIAnswerProvider
+from app.research_analysis import (
+    EvidenceAnalysisResponse,
+    OpenAIPaperComparisonExtractor,
+    ResearchEvidenceAnalysisService,
+)
 from app.retrieval import HybridSearchService
 
 router = APIRouter(tags=["papers"])
@@ -82,7 +88,17 @@ def get_answer_service(
             configured_limit = int(os.getenv("QA_RETRIEVAL_LIMIT", "12"))
         except ValueError:
             configured_limit = 12
-        yield EvidenceAnswerService(search, answer_provider, retrieval_limit=min(max(configured_limit, 1), 40))
+        evaluator = OpenAIClaimEvidenceEvaluator(client) if os.getenv("OPENAI_API_KEY") else None
+        yield EvidenceAnswerService(
+            search, answer_provider, evidence_evaluator=evaluator,
+            retrieval_limit=min(max(configured_limit, 1), 40),
+        )
+
+
+def get_research_analysis_service():
+    with httpx.Client(timeout=httpx.Timeout(60.0)) as client:
+        extractor = OpenAIPaperComparisonExtractor(client)
+        yield ResearchEvidenceAnalysisService(extractor)
 
 
 @router.get("/papers/search", response_model=SearchResponse)
@@ -219,6 +235,24 @@ def answer_question(
         raise HTTPException(status_code=422, detail="Enter a research question.")
     try:
         return service.answer(question, repo.list(), request.retrieval_limit)
+    except AnswerProviderError as exc:
+        code = 503 if "not configured" in str(exc).lower() else 502
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+
+@router.post("/papers/evidence-analysis", response_model=EvidenceAnalysisResponse)
+def analyze_research_evidence(
+    request: AnswerRequest,
+    repo: PaperLibrary = Depends(get_library),
+    answer_service: EvidenceAnswerService = Depends(get_answer_service),
+    analysis_service: ResearchEvidenceAnalysisService = Depends(get_research_analysis_service),
+) -> EvidenceAnalysisResponse:
+    question = request.question.strip()
+    if not question:
+        raise HTTPException(status_code=422, detail="Enter a research question.")
+    try:
+        answer = answer_service.answer(question, repo.list(), request.retrieval_limit)
+        return analysis_service.analyze(answer, repo.list())
     except AnswerProviderError as exc:
         code = 503 if "not configured" in str(exc).lower() else 502
         raise HTTPException(status_code=code, detail=str(exc)) from exc

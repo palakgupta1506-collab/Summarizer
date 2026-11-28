@@ -4,7 +4,7 @@ An evidence-first research assistant for discovering academic papers, collecting
 
 ## Project status
 
-Milestone 1 created the Next.js frontend and FastAPI service. Milestone 2 added live OpenAlex and arXiv discovery, a persistent paper library, and manual PDF uploads. Milestone 3 added page-aware PDF text extraction and hybrid passage search. Milestone 4 adds evidence-grounded question answering with per-claim source matching and separate paper findings and overall evidence.
+Milestone 1 created the Next.js frontend and FastAPI service. Milestone 2 added live OpenAlex and arXiv discovery, a persistent paper library, and manual PDF uploads. Milestone 3 added page-aware PDF text extraction and hybrid passage search. Milestone 4 added evidence-grounded question answering. Milestone 5 adds claim-support checks, transparent evidence-strength reasoning, and a source-linked paper comparison table.
 
 ## Architecture
 
@@ -29,6 +29,8 @@ backend/app/processing.py  PDF processing lifecycle and metadata updates
 backend/app/passages.py    JSON and optional PostgreSQL passage stores
 backend/app/retrieval.py   Keyword, semantic, and hybrid retrieval
 backend/app/qa.py          Evidence-restricted answer provider and citation checks
+backend/app/evaluation.py  Modular claim-to-passage support evaluator
+backend/app/research_analysis.py  Comparison extraction and evidence-strength rules
 backend/migrations/        Versioned PostgreSQL schema migrations
 backend/tests/             Mocked integrations and known-text PDF fixtures
 backend/data/              Local library and passages (runtime, Git-ignored)
@@ -65,6 +67,7 @@ Open http://localhost:3000. The API documentation is at http://localhost:8000/do
 - `OPENALEX_API_KEY` is optional for limited testing and recommended for regular discovery. arXiv does not require a key.
 - `OPENAI_API_KEY` enables real embeddings for semantic search. The default `OPENAI_EMBEDDING_MODEL` is `text-embedding-3-small`. Without a key, keyword search remains available and the UI reports semantic search as unavailable. Passage text and queries are sent to the configured embeddings service when enabled.
 - The same `OPENAI_API_KEY` enables evidence-grounded answer generation through the OpenAI Responses API. `OPENAI_CHAT_MODEL` selects the answer model (default `gpt-6.2-astra`), and `QA_RETRIEVAL_LIMIT` sets the default passage limit (1–40, default 12). Missing credentials or provider errors return a visible error; the app never falls back to an uncited general answer.
+- `OPENAI_VERIFICATION_MODEL` optionally selects the model used for claim-support verification and paper-field extraction. It defaults to `OPENAI_CHAT_MODEL`. Verification is a prompted LLM baseline, not a trained or calibrated classifier; no confidence score is shown.
 - `DATABASE_URL` is optional. Set it to a PostgreSQL connection string to enable the pgvector passage store. The app applies numbered SQL migrations on startup and requires permission to install PostgreSQL's `vector` extension. Leave it empty for the local JSON passage store. The paper library remains JSON-backed in this milestone.
 
 ## Search and PDF behavior
@@ -73,9 +76,11 @@ Uploaded PDFs are checked and processed with PyMuPDF. Extractable text is divide
 
 Keyword retrieval uses BM25-style scoring in local JSON storage or PostgreSQL full-text search. When real vectors exist, semantic retrieval is combined with keyword results using reciprocal-rank fusion. No placeholder embeddings are generated. Pages with little extractable text and embedded image content are flagged as possibly scanned. OCR is not implemented; the interface says so and indexes other text pages if available.
 
-Key routes include `GET /api/v1/papers/search?q=...`, `GET/POST /api/v1/papers/library`, `DELETE /api/v1/papers/library/{paper_id}`, `POST /api/v1/papers/upload`, `POST /api/v1/papers/library/{paper_id}/process`, `GET /api/v1/papers/library/{paper_id}/passages`, `GET /api/v1/papers/passages/search?q=...`, `POST /api/v1/papers/answer`, and `GET /api/v1/papers/uploads/{filename}`.
+Key routes include `GET /api/v1/papers/search?q=...`, `GET/POST /api/v1/papers/library`, `DELETE /api/v1/papers/library/{paper_id}`, `POST /api/v1/papers/upload`, `POST /api/v1/papers/library/{paper_id}/process`, `GET /api/v1/papers/library/{paper_id}/passages`, `GET /api/v1/papers/passages/search?q=...`, `POST /api/v1/papers/answer`, `POST /api/v1/papers/evidence-analysis`, and `GET /api/v1/papers/uploads/{filename}`.
 
-The answer route uses the existing hybrid passage search. The model returns structured claims labeled as findings, interpretations, or speculation, with retrieved evidence IDs and exact supporting quotes. The backend drops claims with invented, unknown, misattributed IDs, or quotes absent from the cited text. It includes exact excerpts for inspection. Individual paper findings and collection-level evidence are shown separately. Abstracts may be used only when no PDF passage matches, and those answers are labeled abstract-based with no invented PDF page number. These checks guarantee traceability and quote matching, not that a cited excerpt logically proves a claim; readers should inspect the displayed text.
+The answer route uses existing hybrid passage search. It checks citation IDs, paper mappings, and exact supporting quotes before showing any claim. The `/api/v1/papers/evidence-analysis` route then evaluates each claim against each cited passage as Supported, Partially supported, Unsupported, or Contradicted. A quote match only proves the quote exists; the separate semantic evaluator can still be wrong, so inspect the linked excerpt and explanation. Individual findings, agreements/disagreements, overall evidence, and comparisons are separate. Comparison fields carry exact source excerpts, passage IDs, and pages; missing values read `Not reported`. Abstract-based answers are labeled and never assigned a PDF page number.
+
+Evidence strength is a transparent rule-based analytical aid based on support labels, full-text availability, reported design details, sample/dataset context, limitations, and comparable setups. Paper count is only a minimum coverage condition and never sufficient by itself. This is not a formal systematic-review grade or proof of truth. If verification or comparison fails, the rating is unavailable rather than guessed.
 
 ## Tests and checks
 
@@ -88,3 +93,8 @@ Run backend tests with `cd backend; python -m pip install -r requirements-dev.tx
 - Section detection is heuristic and may miss unusual headings.
 - The paper library and default passage store use local JSON intended for a single workspace, not concurrent multi-user deployment. The optional PostgreSQL passage adapter is staged and needs a configured PostgreSQL server for runtime verification.
 - Semantic search requires API credentials and service availability. On embedding failure, keyword search remains available with a warning.
+- Claim support and comparison fields use an LLM baseline and may misclassify entailment or omit details. Labels are not calibrated probabilities. The evidence-strength rubric is conservative and coarse, and does not replace expert review.
+
+## Future labeled evaluator data
+
+No custom classifier has been trained. A future implementation can replace the `ClaimEvidenceEvaluator` using SciFact and separately labeled project examples. Keep `train.jsonl`, `validation.jsonl`, and `test.jsonl` in private, Git-ignored data storage. Record the claim, exact passage, one of the four project labels, rationale, and source identifiers. Split by paper and grouped near-duplicate claim to prevent leakage. Use training data for fitting, validation for model selection, and hold out test data until final evaluation. Report macro-F1, per-label precision/recall/F1, and a confusion matrix. Show confidence only after evaluation on held-out calibration data. Never include private PDFs or credentials in the dataset or Git.

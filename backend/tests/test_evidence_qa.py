@@ -133,7 +133,7 @@ def test_abstract_only_evidence_is_explicitly_labeled_and_has_no_fake_page(tmp_p
     assert result.retrieval_mode == "abstract_keyword"
     assert result.citations[0].source_type == "abstract"
     assert result.citations[0].page_number is None
-    assert "Abstract-based answer" in result.warnings[-1]
+    assert any("Abstract-based answer" in warning for warning in result.warnings)
 
 
 def test_missing_credentials_fail_closed_when_relevant_evidence_exists(tmp_path: Path) -> None:

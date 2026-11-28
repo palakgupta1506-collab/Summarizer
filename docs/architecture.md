@@ -32,7 +32,9 @@ backend/app/
   embeddings.py        real OpenAI embeddings adapter
   passages.py          JSON and optional PostgreSQL passage repositories
   retrieval.py         keyword/semantic retrieval and rank fusion
-  qa.py                evidence retrieval, answer provider, claim citation checks
+  qa.py                evidence retrieval, answer provider, quote checks, claim verification orchestration
+  evaluation.py        replaceable claim-to-passage evaluator protocol and OpenAI baseline
+  research_analysis.py source-verified paper field extraction and transparent strength rubric
 backend/migrations/    numbered PostgreSQL schema migrations
 frontend/src/app/      discovery, library, processing state, passage search
 ```
@@ -57,15 +59,31 @@ Search hits join back to saved paper metadata and include title, original PDF UR
 
 ## Evidence-grounded answers
 
-`POST /api/v1/papers/answer` runs the existing `HybridSearchService` over the current paper library. The request can choose 1–40 passages (default 12, configurable through `QA_RETRIEVAL_LIMIT`). The answer service deduplicates exact repeated text, caps repeated passages per paper, and retains passage IDs and page numbers. If no PDF passage is found, a small lexical match over saved abstracts can provide clearly labeled abstract-only evidence. Abstract evidence has no page number and links to its source record; the system does not imply the full paper was read.
+`POST /api/v1/papers/answer` runs the existing `HybridSearchService` over the current paper library. The request can choose 1–40 passages (default 12, configurable through `QA_RETRIEVAL_LIMIT`). The answer service deduplicates exact repeated text, caps repeated passages per paper, and retains passage IDs and page numbers. If no PDF passage is found, a small lexical match over saved abstracts can provide clearly labeled abstract-only evidence. Abstract evidence has no page number and links to its source record; the system does not imply the full paper was read. The `/api/v1/papers/evidence-analysis` route wraps this answer with source comparison and strength assessment.
 
 `AnswerProvider` separates answer generation from retrieval. The default OpenAI Responses API adapter uses `OPENAI_API_KEY` and `OPENAI_CHAT_MODEL`. It asks for JSON output, with every claim represented alongside a `finding`, `interpretation`, or `speculation` label, citation IDs, and one exact supporting quote per cited ID. The backend checks each ID and quote against the evidence sent in the request. It drops unknown IDs, unknown paper IDs, cross-paper attributions, claims with any fabricated IDs or unsupported quote, and disagreements that do not cite at least two distinct papers. Only evidence used by surviving claims is returned, with exact source text and bibliographic fields. No answer is generated when retrieval finds no evidence. Missing credentials and model errors become API errors; there is no uncited fallback.
 
-These checks ensure each displayed citation points to a retrieved evidence item and its supporting quote occurs in the cited text. They do **not** prove that the passage logically entails the claim; the interface displays exact excerpts so a reader can assess support. The prompt requests that methods and disagreements be stated only when evidence supports them and that speculation be labeled, but semantic claim verification remains a limitation of generative models. Abstract-only output is marked separately.
+### Claim-to-evidence review
+
+`ClaimEvidenceEvaluator` receives one claim/source-passage pair with claim type, exact text, paper metadata, page, section, and source type. The default `OpenAIClaimEvidenceEvaluator` is a prompted Responses API baseline using `OPENAI_VERIFICATION_MODEL` (falls back to `OPENAI_CHAT_MODEL`). It returns Supported, Partially supported, Unsupported, or Contradicted plus a short rationale. Returned indices are rebound to input records; missing/duplicate records invalidate the batch. The resulting source passage ID is set by the backend, never trusted from model output. A claim with multiple citations is Supported only if all passage labels are Supported; all Contradicted yields Contradicted; all Unsupported yields Unsupported; mixed labels yield Partially supported. This preserves quote/ID checks while testing semantic support separately. If the evaluator is missing or fails, the UI says verification is unavailable and assigns no labels.
+
+No confidence score is currently shown. LLM labels and explanations are not calibrated and may be incorrect. Exact quote matching establishes traceability, not entailment; semantic review is a second fallible model judgment, not proof.
+
+### Comparison and strength evaluation
+
+Paper comparison extracts research objective, method, model, dataset, sample/population, metrics, key result, and limitations from the answer's cited passages only. Every non-empty field must provide a citation ID belonging to that paper and an exact quote contained in that passage. Invalid or absent information is rendered as `Not reported`. Each accepted field stores citation ID, passage ID, original page, and quote. Provider failure makes comparison unavailable, rather than displaying fabricated fields.
+
+Agreement and disagreement statements remain answer claims and are independently checked against each cited passage. Cross-paper comparability notes compare only reported model, dataset, metric, sample, and method values. They describe differences or missing information and do not infer why results differ.
+
+The evidence-strength rubric is deterministic and exposes its factor coverage and reasons: direct support labels, full text versus abstract-only sources, reported method/design detail, dataset and sample, evaluation metrics, limitations, contradictions, and whether at least two studies share reported setup dimensions. Strong requires at least three full-text studies, supported-only claims, complete reported comparison fields, and comparable setup. Moderate requires at least two full-text studies, supported claims without contradiction, and reported method/metric overlap. Other mixed or incomplete full-text evidence is Limited; no full text is Insufficient. This threshold rubric cannot grade study quality itself and is not a formal systematic-review framework or proof of truth. It explicitly treats study count as a minimum coverage condition, not a score. When semantic verification or comparison extraction fails, strength is unavailable.
+
+### Future labeled evaluators
+
+No custom model has been trained. A replacement can implement `ClaimEvidenceEvaluator`. For SciFact and future project annotations, store separate train/validation/test JSONL files outside version control. Each row needs a claim, exact evidence passage, project label, rationale, source/paper ID, and split provenance. Keep papers and near-duplicate claims grouped within one split to avoid leakage. Train only on training data, choose settings on validation, and evaluate once on held-out test. Report macro-F1, per-label precision/recall/F1, confusion matrix, and evidence/rationale quality. If confidence is later exposed, measure calibration on a separate held-out calibration partition first. Never commit credentials or private PDFs alongside labels.
 
 ## Tests
 
-Backend tests use fixture PDFs with known metadata/text/page numbers and an image-only scanned fixture. They test extraction, page retention, scan status, chunk boundaries and overlap, duplicate and invalid uploads, library cleanup, keyword and semantic retrieval, embedding parsing, multi-paper answers, abstract-only labels, missing evidence/credentials, provider failures, citation mapping, and rejection of fabricated IDs. HTTPX `MockTransport` supplies OpenAlex, arXiv, embedding, and answer-model responses; tests need no live API or database server.
+Backend tests use fixture PDFs with known metadata/text/page numbers and an image-only scanned fixture. They test extraction, page retention, scan status, chunk boundaries and overlap, duplicate and invalid uploads, library cleanup, keyword and semantic retrieval, embedding parsing, multi-paper answers, abstract-only labels, missing evidence/credentials, provider failures, citation mapping, rejection of fabricated IDs, all four claim-support labels, comparison quote/passage mapping, missing metadata, comparability, and strength thresholds. HTTPX `MockTransport` supplies OpenAlex, arXiv, embedding, answer, verification, and comparison responses; tests need no live API or database server.
 
 ## Phases
 
@@ -73,7 +91,7 @@ Backend tests use fixture PDFs with known metadata/text/page numbers and an imag
 2. **Complete:** OpenAlex/arXiv discovery, normalized source-linked records, deduplication, JSON library, PDF upload.
 3. **Complete:** PDF extraction, scan detection, page-aware chunking, keyword and optional semantic retrieval, optional PostgreSQL passage store.
 4. **Complete:** evidence-grounded question answering, passage citations, separate paper findings and overall evidence, and explicit insufficiency/abstract-only states.
-5. Paper comparisons, visible disagreements, and evidence quality.
+5. **Complete:** claim-to-passage verification, transparent evidence strength, traceable paper comparisons, and visible agreement/disagreement analysis.
 6. Background processing, deployment, and advanced research workflows.
 
 ## Limitations and safety boundaries

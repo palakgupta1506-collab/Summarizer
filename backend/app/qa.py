@@ -11,6 +11,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.embeddings import EmbeddingProvider
+from app.evaluation import ClaimEvidenceEvaluator, EvaluationProviderError, EvidenceCheckInput
 from app.models import Paper
 from app.retrieval import HybridSearchService
 
@@ -50,8 +51,25 @@ class PaperFinding(BaseModel):
 class GeneratedAnswer(BaseModel):
     individual_findings: list[PaperFinding] = Field(default_factory=list)
     overall_evidence: list[EvidenceClaim] = Field(default_factory=list)
+    agreements: list[EvidenceClaim] = Field(default_factory=list)
     disagreements: list[EvidenceClaim] = Field(default_factory=list)
     limitations: list[EvidenceClaim] = Field(default_factory=list)
+
+
+class SourceAssessment(BaseModel):
+    source_passage_id: str
+    classification: Literal["Supported", "Partially supported", "Unsupported", "Contradicted"]
+    explanation: str
+    confidence_score: None = None
+
+
+class ClaimVerification(BaseModel):
+    claim_text: str
+    claim_type: Literal["finding", "interpretation", "speculation"]
+    citation_ids: list[str]
+    classification: Literal["Supported", "Partially supported", "Unsupported", "Contradicted"]
+    explanation: str
+    source_assessments: list[SourceAssessment]
 
 
 class AnswerResponse(BaseModel):
@@ -60,9 +78,12 @@ class AnswerResponse(BaseModel):
     retrieval_mode: Literal["hybrid", "keyword", "abstract_keyword", "none"]
     individual_findings: list[PaperFinding]
     overall_evidence: list[EvidenceClaim]
+    agreements: list[EvidenceClaim] = Field(default_factory=list)
     disagreements: list[EvidenceClaim]
     limitations: list[EvidenceClaim]
     citations: list[EvidenceCitation]
+    verifications: list[ClaimVerification] = Field(default_factory=list)
+    verification_status: Literal["complete", "unavailable", "not_applicable"] = "not_applicable"
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -105,7 +126,8 @@ class OpenAIAnswerProvider:
             "method differences only when stated in evidence. Label interpretations/speculation explicitly and cite "
             "their basis. If evidence does not answer a point, say so in limitations. Do not infer evidence strength "
             "from the number of papers. Return JSON with exactly these top-level arrays: "
-            "individual_findings (objects with paper_id and claims), overall_evidence, disagreements, limitations. "
+            "individual_findings (objects with paper_id and claims), overall_evidence, agreements, disagreements, limitations. "
+            "Use agreements only when at least two distinct papers report a compatible result; cite evidence from each. "
             "Every claim is an object with text, citation_ids, and supporting_quotes. supporting_quotes is an object "
             "mapping every cited ID to an exact verbatim substring copied from that evidence excerpt. "
             "Every claim also has claim_type, one of finding, interpretation, or speculation. "
@@ -149,11 +171,13 @@ class EvidenceAnswerService:
         self,
         retrieval: HybridSearchService,
         answer_provider: AnswerProvider | None,
+        evidence_evaluator: ClaimEvidenceEvaluator | None = None,
         retrieval_limit: int = 12,
         per_paper_limit: int = 4,
     ) -> None:
         self.retrieval = retrieval
         self.answer_provider = answer_provider
+        self.evidence_evaluator = evidence_evaluator
         self.retrieval_limit = retrieval_limit
         self.per_paper_limit = per_paper_limit
 
@@ -207,7 +231,7 @@ class EvidenceAnswerService:
             warnings.append("No relevant passages or matching abstracts were found. The system did not ask the model to answer.")
             return AnswerResponse(
                 question=query, status="insufficient_evidence", retrieval_mode="none",
-                individual_findings=[], overall_evidence=[], disagreements=[], limitations=[], citations=[], warnings=warnings,
+                individual_findings=[], overall_evidence=[], agreements=[], disagreements=[], limitations=[], citations=[], warnings=warnings,
             )
         if self.answer_provider is None:
             raise AnswerProviderError("OPENAI_API_KEY is not configured. Evidence was found, but answer generation is unavailable.")
@@ -224,6 +248,10 @@ class EvidenceAnswerService:
             if valid_claims:
                 clean_findings.append(PaperFinding(paper_id=finding.paper_id, claims=valid_claims))
         clean_overall = _claims_with_valid_citations(generated.overall_evidence, allowed)
+        clean_agreements = [
+            claim for claim in _claims_with_valid_citations(generated.agreements, allowed)
+            if len({allowed[citation_id].paper_id for citation_id in claim.citation_ids}) > 1
+        ]
         clean_disagreements = [
             claim for claim in _claims_with_valid_citations(generated.disagreements, allowed)
             if len({allowed[citation_id].paper_id for citation_id in claim.citation_ids}) > 1
@@ -233,25 +261,100 @@ class EvidenceAnswerService:
             citation_id
             for finding in clean_findings for claim in finding.claims for citation_id in claim.citation_ids
         }
-        cited_ids.update(citation_id for group in (clean_overall, clean_disagreements, clean_limitations) for claim in group for citation_id in claim.citation_ids)
+        cited_ids.update(citation_id for group in (clean_overall, clean_agreements, clean_disagreements, clean_limitations) for claim in group for citation_id in claim.citation_ids)
         citations = [item for item in evidence if item.citation_id in cited_ids]
         if not cited_ids:
             warnings.append("The model returned no claims with citations that matched retrieved evidence; no answer was shown.")
         status: Literal["grounded", "abstract_based", "insufficient_evidence"] = (
             "abstract_based" if evidence and all(item.source_type == "abstract" for item in evidence) else "grounded"
         )
-        if not any((clean_findings, clean_overall, clean_disagreements, clean_limitations)):
+        if not any((clean_findings, clean_overall, clean_agreements, clean_disagreements, clean_limitations)):
             status = "insufficient_evidence"
+        verifications: list[ClaimVerification] = []
+        verification_status: Literal["complete", "unavailable", "not_applicable"] = "not_applicable"
+        surviving_claims = [
+            claim for finding in clean_findings for claim in finding.claims
+        ] + clean_overall + clean_agreements + clean_disagreements + clean_limitations
+        if surviving_claims:
+            if self.evidence_evaluator is None:
+                verification_status = "unavailable"
+                warnings.append("Citation traceability passed, but claim support verification is unavailable; no support labels were assigned.")
+            else:
+                try:
+                    source_by_id = {item.citation_id: item for item in citations}
+                    tasks: list[EvidenceCheckInput] = []
+                    claim_task_indexes: list[list[int]] = []
+                    for claim in surviving_claims:
+                        indexes: list[int] = []
+                        for citation_id in claim.citation_ids:
+                            source = source_by_id[citation_id]
+                            indexes.append(len(tasks))
+                            tasks.append(EvidenceCheckInput(
+                                claim=claim.text,
+                                claim_type=claim.claim_type,
+                                source_passage_id=source.passage_id,
+                                passage_text=source.exact_text,
+                                paper_id=source.paper_id,
+                                paper_title=source.paper_title,
+                                authors=source.authors,
+                                publication_year=source.publication_year,
+                                page_number=source.page_number,
+                                section_heading=source.section_heading,
+                                source_type=source.source_type,
+                            ))
+                        claim_task_indexes.append(indexes)
+                    checks = self.evidence_evaluator.evaluate(tasks)
+                    if len(checks) != len(tasks):
+                        raise EvaluationProviderError("The verifier did not return one assessment per claim-source pair.")
+                    for claim, indexes in zip(surviving_claims, claim_task_indexes, strict=True):
+                        source_assessments = [
+                            SourceAssessment(
+                                source_passage_id=tasks[index].source_passage_id,
+                                classification=checks[index].classification,
+                                explanation=checks[index].explanation,
+                            )
+                            for index in indexes
+                        ]
+                        verifications.append(_combine_source_assessments(claim, source_assessments))
+                    verification_status = "complete"
+                except (EvaluationProviderError, ValueError, KeyError) as exc:
+                    verification_status = "unavailable"
+                    verifications = []
+                    warnings.append(f"Citation traceability passed, but claim support verification failed; no support labels were assigned. {exc}")
         return AnswerResponse(
             question=query, status=status, retrieval_mode=retrieval_mode,
-            individual_findings=clean_findings, overall_evidence=clean_overall,
+            individual_findings=clean_findings, overall_evidence=clean_overall, agreements=clean_agreements,
             disagreements=clean_disagreements, limitations=clean_limitations,
-            citations=citations, warnings=warnings,
+            citations=citations, verifications=verifications, verification_status=verification_status, warnings=warnings,
         )
 
 
 def _claims_with_valid_citations(claims: Sequence[EvidenceClaim], allowed: dict[str, EvidenceCitation]) -> list[EvidenceClaim]:
     return [claim for claim in claims if _claim_has_valid_support(claim, allowed)]
+
+
+def _combine_source_assessments(claim: EvidenceClaim, assessments: list[SourceAssessment]) -> ClaimVerification:
+    labels = {item.classification for item in assessments}
+    if labels == {"Supported"}:
+        classification = "Supported"
+    elif labels == {"Contradicted"}:
+        classification = "Contradicted"
+    elif labels == {"Unsupported"}:
+        classification = "Unsupported"
+    else:
+        classification = "Partially supported"
+    explanations = "; ".join(
+        f"{assessment.source_passage_id}: {assessment.classification} — {assessment.explanation}"
+        for assessment in assessments
+    )
+    return ClaimVerification(
+        claim_text=claim.text,
+        claim_type=claim.claim_type,
+        citation_ids=claim.citation_ids,
+        classification=classification,
+        explanation=explanations,
+        source_assessments=assessments,
+    )
 
 
 def _claim_has_valid_support(

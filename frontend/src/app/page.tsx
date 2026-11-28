@@ -51,9 +51,17 @@ type AnswerResponse = {
   question: string; status: "grounded" | "abstract_based" | "insufficient_evidence";
   retrieval_mode: "hybrid" | "keyword" | "abstract_keyword" | "none";
   individual_findings: PaperFinding[]; overall_evidence: EvidenceClaim[];
-  disagreements: EvidenceClaim[]; limitations: EvidenceClaim[];
-  citations: EvidenceCitation[]; warnings: string[];
+  agreements: EvidenceClaim[]; disagreements: EvidenceClaim[]; limitations: EvidenceClaim[];
+  citations: EvidenceCitation[]; verification_status: "complete" | "unavailable" | "not_applicable";
+  verifications: ClaimVerification[]; warnings: string[];
 };
+type SourceAssessment = { source_passage_id: string; classification: "Supported" | "Partially supported" | "Unsupported" | "Contradicted"; explanation: string; confidence_score: null };
+type ClaimVerification = { claim_text: string; claim_type: EvidenceClaim["claim_type"]; citation_ids: string[]; classification: SourceAssessment["classification"]; explanation: string; source_assessments: SourceAssessment[] };
+type ComparisonField = { value: string; source_passage_id: string | null; citation_id: string | null; page_number: number | null; supporting_quote: string | null };
+type PaperComparison = { paper_id: string; title: string; authors: string[]; publication_year: number | null; source_url: string | null; fields: Record<string, ComparisonField> };
+type EvidenceStrength = { rating: "Strong" | "Moderate" | "Limited" | "Insufficient" | null; status: "evaluated" | "unavailable"; reasons: string[]; factors: Record<string, string>; disclaimer: string };
+type ComparabilityNote = { paper_ids: string[]; note: string; citation_ids: string[] };
+type EvidenceAnalysisResponse = { answer: AnswerResponse; evidence_strength: EvidenceStrength; paper_comparisons: PaperComparison[]; comparison_status: "complete" | "unavailable" | "not_applicable"; comparability_notes: ComparabilityNote[]; warnings: string[] };
 
 const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
@@ -111,12 +119,13 @@ function PaperCard({ paper, saved, busy, onAdd, onRemove, onProcess }: {
   );
 }
 
-function ClaimText({ claim, citations }: { claim: EvidenceClaim; citations: EvidenceCitation[] }) {
+function ClaimText({ claim, citations, verifications }: { claim: EvidenceClaim; citations: EvidenceCitation[]; verifications: ClaimVerification[] }) {
   const citationNumbers = new Map(citations.map((citation, index) => [citation.citation_id, index + 1]));
-  return <p className="answer-claim"><span className={`claim-type claim-${claim.claim_type}`}>{claim.claim_type}</span>{claim.text} <span className="claim-citations">{claim.citation_ids.map((id) => {
+  const verification = verifications.find((item) => item.claim_text === claim.text && item.citation_ids.join("|") === claim.citation_ids.join("|"));
+  return <div className="answer-claim-wrap"><p className="answer-claim"><span className={`claim-type claim-${claim.claim_type}`}>{claim.claim_type}</span>{claim.text} <span className="claim-citations">{claim.citation_ids.map((id) => {
     const number = citationNumbers.get(id);
     return number ? <a key={id} href={`#answer-source-${encodeURIComponent(id)}`} aria-label={`Open citation ${number}`}>[{number}]</a> : null;
-  })}</span></p>;
+  })}</span></p>{verification && <details className="claim-verification"><summary className={`verification-status status-${verification.classification.replaceAll(" ", "-").toLowerCase()}`}>{verification.classification} · Why?</summary><p>{verification.explanation}</p>{verification.source_assessments.map((source) => <div className="source-verdict" key={source.source_passage_id}><a href={`#answer-source-${encodeURIComponent(source.source_passage_id)}`}>{source.source_passage_id}</a><span>{source.classification}: {source.explanation}</span></div>)}</details>}</div>;
 }
 
 function CitationCard({ citation, number }: { citation: EvidenceCitation; number: number }) {
@@ -126,6 +135,20 @@ function CitationCard({ citation, number }: { citation: EvidenceCitation; number
     <blockquote>{citation.exact_text}</blockquote>
     <div className="citation-links">{citation.source_url && <a href={citation.source_url} target="_blank" rel="noreferrer">Original paper ↗</a>}{pdfHref && <a href={pdfHref} target="_blank" rel="noreferrer">{citation.page_number ? `Open PDF at page ${citation.page_number} ↗` : "Open PDF ↗"}</a>}</div>
   </details>;
+}
+
+function ResearchReview({ analysis }: { analysis: EvidenceAnalysisResponse }) {
+  const strength = analysis.evidence_strength;
+  return <section className="evidence-evaluation-section">
+    {analysis.warnings.map((warning) => <div className="answer-warning" key={warning}>{warning}</div>)}
+    <div className="evaluation-heading"><div><span>RESEARCH EVIDENCE REVIEW</span><h3>Evidence strength</h3></div><strong className={`strength-badge strength-${strength.rating?.toLowerCase() ?? "unavailable"}`}>{strength.rating ?? "Not evaluated"}</strong></div>
+    <p className="strength-disclaimer">{strength.disclaimer}</p>
+    <ul className="strength-reasons">{strength.reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>
+    {!!analysis.comparability_notes.length && <div className="comparability-notes"><h4>Can these studies be compared?</h4>{analysis.comparability_notes.map((note, index) => <p key={`${note.paper_ids.join("-")}-${index}`}>{note.note}{note.citation_ids.map((id) => <a key={id} href={`#answer-source-${encodeURIComponent(id)}`}> [source]</a>)}</p>)}</div>}
+    <div className="comparison-heading"><h3>Paper comparison</h3><span>Each reported field links to its source passage. Missing details stay “Not reported”.</span></div>
+    {analysis.comparison_status === "unavailable" && <div className="answer-warning">Comparison extraction is unavailable; no study details were filled in.</div>}
+    {analysis.paper_comparisons.length > 0 && <div className="comparison-table-scroll"><table className="comparison-table"><thead><tr><th>Paper</th><th>Objective</th><th>Method / approach</th><th>Model</th><th>Dataset</th><th>Sample / population</th><th>Metrics</th><th>Key result</th><th>Limitations</th></tr></thead><tbody>{analysis.paper_comparisons.map((paper) => <tr key={paper.paper_id}><th scope="row"><strong>{paper.title}</strong><small>{paper.authors.length ? paper.authors.join(", ") : "Authors unavailable"}{paper.publication_year ? ` · ${paper.publication_year}` : " · Year unavailable"}</small>{paper.source_url && <a href={paper.source_url} target="_blank" rel="noreferrer">Original paper ↗</a>}</th>{["research_objective", "method", "model", "dataset", "sample_or_population", "evaluation_metrics", "key_result", "limitations"].map((field) => { const value = paper.fields[field]; return <td key={field}><span>{value?.value ?? "Not reported"}</span>{value?.citation_id && value.supporting_quote && <a className="comparison-source" href={`#answer-source-${encodeURIComponent(value.citation_id)}`} title={value.supporting_quote}>Source · {value.page_number ? `page ${value.page_number}` : "abstract"}</a>}</td>;})}</tr>)}</tbody></table></div>}
+  </section>;
 }
 
 export default function Home() {
@@ -151,6 +174,7 @@ export default function Home() {
   const [answerBusy, setAnswerBusy] = useState(false);
   const [answerError, setAnswerError] = useState("");
   const [answer, setAnswer] = useState<AnswerResponse | null>(null);
+  const [evidenceAnalysis, setEvidenceAnalysis] = useState<EvidenceAnalysisResponse | null>(null);
   const [retrievalLimit, setRetrievalLimit] = useState(12);
   const [questionHistory, setQuestionHistory] = useState<string[]>([]);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -233,15 +257,15 @@ export default function Home() {
     event.preventDefault();
     const question = researchQuestion.trim();
     if (!question) { setAnswerError("Enter a research question."); return; }
-    setAnswerBusy(true); setAnswerError(""); setAnswer(null);
+    setAnswerBusy(true); setAnswerError(""); setAnswer(null); setEvidenceAnalysis(null);
     try {
-      const response = await fetch(`${apiBase}/api/v1/papers/answer`, {
+      const response = await fetch(`${apiBase}/api/v1/papers/evidence-analysis`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ question, retrieval_limit: retrievalLimit }),
       });
       if (!response.ok) throw new Error(await readError(response));
-      const data = await response.json() as AnswerResponse;
-      setAnswer(data);
+      const data = await response.json() as EvidenceAnalysisResponse;
+      setAnswer(data.answer); setEvidenceAnalysis(data);
       setQuestionHistory((current) => [question, ...current.filter((item) => item !== question)].slice(0, 5));
     } catch (error) { setAnswerError(error instanceof Error ? error.message : "Evidence-based answer could not be generated."); }
     finally { setAnswerBusy(false); }
@@ -289,21 +313,24 @@ export default function Home() {
             {answerBusy && <div className="answer-loading" role="status"><span className="loading-dot"/> Searching papers and preparing a cited answer…</div>}
             {answer && <section className="answer-result" aria-live="polite">
               {answer.warnings.map((warning) => <div className="answer-warning" key={warning}>{warning}</div>)}
+              {answer.status !== "insufficient_evidence" && <div className={`verification-banner ${answer.verification_status === "complete" ? "verification-done" : "verification-pending"}`}><strong>{answer.verification_status === "complete" ? "Claim support reviewed" : "Claim support not verified"}</strong><span>{answer.verification_status === "complete" ? "Each citation was assessed against its claim. Evaluator confidence is not calibrated; inspect the linked text." : "The answer is traceable, but no Supported/Unsupported label has been assigned."}</span></div>}
               {answer.status === "insufficient_evidence" ? <div className="answer-insufficient"><strong>There isn’t enough evidence in this library to answer.</strong><span>Try adding or processing relevant full-text PDFs. No general-knowledge answer was generated.</span></div> : <>
                 {answer.status === "abstract_based" && <div className="abstract-banner"><strong>Abstract-based answer</strong><span>Only matching abstracts were available. Full-text findings and page-level passages were not retrieved.</span></div>}
                 <div className="answer-section-block"><div className="answer-section-title"><span>A</span><div><h3>Individual paper findings</h3><p>What each cited paper reports in the retrieved evidence.</p></div></div>
                   {answer.individual_findings.length ? answer.individual_findings.map((finding) => {
                     const citation = answer.citations.find((item) => item.paper_id === finding.paper_id);
-                    return <article className="finding-card" key={finding.paper_id}><h4>{citation?.paper_title ?? finding.paper_id}</h4><div className="finding-meta">{citation?.authors.join(", ") || "Authors unavailable"}{citation?.publication_year ? ` · ${citation.publication_year}` : ""}</div>{finding.claims.map((claim, index) => <ClaimText key={`${finding.paper_id}-${index}`} claim={claim} citations={answer.citations}/>)}</article>;
+                    return <article className="finding-card" key={finding.paper_id}><h4>{citation?.paper_title ?? finding.paper_id}</h4><div className="finding-meta">{citation?.authors.join(", ") || "Authors unavailable"}{citation?.publication_year ? ` · ${citation.publication_year}` : ""}</div>{finding.claims.map((claim, index) => <ClaimText key={`${finding.paper_id}-${index}`} claim={claim} citations={answer.citations} verifications={answer.verifications}/>)}</article>;
                   }) : <p className="answer-empty-note">No individual-paper claims passed citation matching.</p>}
                 </div>
                 <div className="answer-section-block overall-block"><div className="answer-section-title"><span>B</span><div><h3>Overall evidence</h3><p>What this retrieved collection supports, with differences and limits.</p></div></div>
-                  {answer.overall_evidence.map((claim, index) => <ClaimText key={`overall-${index}`} claim={claim} citations={answer.citations}/>)}
-                  {!!answer.disagreements.length && <div className="evidence-subsection"><h4>Differences between studies</h4>{answer.disagreements.map((claim, index) => <ClaimText key={`difference-${index}`} claim={claim} citations={answer.citations}/>)}</div>}
-                  {!!answer.limitations.length && <div className="evidence-subsection"><h4>Limitations and uncertainty</h4>{answer.limitations.map((claim, index) => <ClaimText key={`limit-${index}`} claim={claim} citations={answer.citations}/>)}</div>}
+                  {answer.overall_evidence.map((claim, index) => <ClaimText key={`overall-${index}`} claim={claim} citations={answer.citations} verifications={answer.verifications}/>)}
+                  {!!answer.agreements.length && <div className="evidence-subsection agreement-subsection"><h4>Findings that agree</h4>{answer.agreements.map((claim, index) => <ClaimText key={`agreement-${index}`} claim={claim} citations={answer.citations} verifications={answer.verifications}/>)}</div>}
+                  {!!answer.disagreements.length && <div className="evidence-subsection"><h4>Findings that disagree</h4>{answer.disagreements.map((claim, index) => <ClaimText key={`difference-${index}`} claim={claim} citations={answer.citations} verifications={answer.verifications}/>)}</div>}
+                  {!!answer.limitations.length && <div className="evidence-subsection"><h4>Limitations and uncertainty</h4>{answer.limitations.map((claim, index) => <ClaimText key={`limit-${index}`} claim={claim} citations={answer.citations} verifications={answer.verifications}/>)}</div>}
                   {!answer.overall_evidence.length && <p className="answer-empty-note">The retrieved excerpts did not support a collection-level conclusion.</p>}
                 </div>
                 <div className="citation-list"><div className="citation-list-heading"><h3>Source passages</h3><span>IDs matched to retrieved records; inspect the exact text below.</span></div>{answer.citations.map((citation, index) => <CitationCard key={citation.citation_id} citation={citation} number={index + 1}/>)}</div>
+                {evidenceAnalysis && <ResearchReview analysis={evidenceAnalysis}/>}
               </>}
             </section>}
             {!!questionHistory.length && <div className="question-history"><span>RECENT QUESTIONS</span>{questionHistory.map((question) => <button key={question} onClick={() => setResearchQuestion(question)} type="button">{question}</button>)}</div>}
