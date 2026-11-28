@@ -32,6 +32,7 @@ backend/app/
   embeddings.py        real OpenAI embeddings adapter
   passages.py          JSON and optional PostgreSQL passage repositories
   retrieval.py         keyword/semantic retrieval and rank fusion
+  qa.py                evidence retrieval, answer provider, claim citation checks
 backend/migrations/    numbered PostgreSQL schema migrations
 frontend/src/app/      discovery, library, processing state, passage search
 ```
@@ -54,16 +55,24 @@ Local keyword search uses BM25-style scoring. PostgreSQL keyword search uses `we
 
 Search hits join back to saved paper metadata and include title, original PDF URL, passage text, page number, and optional section heading. The API does not return stored embedding arrays.
 
+## Evidence-grounded answers
+
+`POST /api/v1/papers/answer` runs the existing `HybridSearchService` over the current paper library. The request can choose 1–40 passages (default 12, configurable through `QA_RETRIEVAL_LIMIT`). The answer service deduplicates exact repeated text, caps repeated passages per paper, and retains passage IDs and page numbers. If no PDF passage is found, a small lexical match over saved abstracts can provide clearly labeled abstract-only evidence. Abstract evidence has no page number and links to its source record; the system does not imply the full paper was read.
+
+`AnswerProvider` separates answer generation from retrieval. The default OpenAI Responses API adapter uses `OPENAI_API_KEY` and `OPENAI_CHAT_MODEL`. It asks for JSON output, with every claim represented alongside a `finding`, `interpretation`, or `speculation` label, citation IDs, and one exact supporting quote per cited ID. The backend checks each ID and quote against the evidence sent in the request. It drops unknown IDs, unknown paper IDs, cross-paper attributions, claims with any fabricated IDs or unsupported quote, and disagreements that do not cite at least two distinct papers. Only evidence used by surviving claims is returned, with exact source text and bibliographic fields. No answer is generated when retrieval finds no evidence. Missing credentials and model errors become API errors; there is no uncited fallback.
+
+These checks ensure each displayed citation points to a retrieved evidence item and its supporting quote occurs in the cited text. They do **not** prove that the passage logically entails the claim; the interface displays exact excerpts so a reader can assess support. The prompt requests that methods and disagreements be stated only when evidence supports them and that speculation be labeled, but semantic claim verification remains a limitation of generative models. Abstract-only output is marked separately.
+
 ## Tests
 
-Backend tests use fixture PDFs with known metadata/text/page numbers and an image-only scanned fixture. They test extraction, page retention, scan status, chunk boundaries and overlap, duplicate and invalid uploads, library cleanup, keyword ranking, semantic ranking, embedding request parsing, and migration indexes. HTTPX `MockTransport` supplies OpenAlex, arXiv, and embedding responses; no test requires a live API or database server.
+Backend tests use fixture PDFs with known metadata/text/page numbers and an image-only scanned fixture. They test extraction, page retention, scan status, chunk boundaries and overlap, duplicate and invalid uploads, library cleanup, keyword and semantic retrieval, embedding parsing, multi-paper answers, abstract-only labels, missing evidence/credentials, provider failures, citation mapping, and rejection of fabricated IDs. HTTPX `MockTransport` supplies OpenAlex, arXiv, embedding, and answer-model responses; tests need no live API or database server.
 
 ## Phases
 
 1. **Complete:** Next.js/FastAPI foundation and health route.
 2. **Complete:** OpenAlex/arXiv discovery, normalized source-linked records, deduplication, JSON library, PDF upload.
 3. **Complete:** PDF extraction, scan detection, page-aware chunking, keyword and optional semantic retrieval, optional PostgreSQL passage store.
-4. Evidence-grounded answers, citation validation, confidence labels, and abstention.
+4. **Complete:** evidence-grounded question answering, passage citations, separate paper findings and overall evidence, and explicit insufficiency/abstract-only states.
 5. Paper comparisons, visible disagreements, and evidence quality.
 6. Background processing, deployment, and advanced research workflows.
 

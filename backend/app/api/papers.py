@@ -9,6 +9,7 @@ from typing import Annotated
 import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
 from app.documents import PDFProcessingError
 from app.library import PaperLibrary
@@ -19,6 +20,7 @@ from app.providers.arxiv import ArxivProvider
 from app.providers.openalex import OpenAlexProvider
 from app.providers.search import PaperSearchService, SearchUnavailable
 from app.processing import PDFDocumentProcessor
+from app.qa import AnswerProviderError, AnswerResponse, EvidenceAnswerService, OpenAIAnswerProvider
 from app.retrieval import HybridSearchService
 
 router = APIRouter(tags=["papers"])
@@ -67,6 +69,20 @@ def get_hybrid_search_service(
     with httpx.Client(timeout=httpx.Timeout(45.0)) as client:
         embedder = OpenAIEmbeddingProvider(client) if os.getenv("OPENAI_API_KEY") else None
         yield HybridSearchService(passage_repo, embedder)
+
+
+def get_answer_service(
+    passage_repo: PassageRepository = Depends(get_passage_repository),
+):
+    with httpx.Client(timeout=httpx.Timeout(60.0)) as client:
+        embedder = OpenAIEmbeddingProvider(client) if os.getenv("OPENAI_API_KEY") else None
+        answer_provider = OpenAIAnswerProvider(client) if os.getenv("OPENAI_API_KEY") else None
+        search = HybridSearchService(passage_repo, embedder)
+        try:
+            configured_limit = int(os.getenv("QA_RETRIEVAL_LIMIT", "12"))
+        except ValueError:
+            configured_limit = 12
+        yield EvidenceAnswerService(search, answer_provider, retrieval_limit=min(max(configured_limit, 1), 40))
 
 
 @router.get("/papers/search", response_model=SearchResponse)
@@ -185,6 +201,27 @@ def search_passages(
     if not query:
         raise HTTPException(status_code=422, detail="Enter a search phrase.")
     return service.search(query, repo.list(), limit)
+
+
+class AnswerRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    retrieval_limit: int = Field(default=12, ge=1, le=40)
+
+
+@router.post("/papers/answer", response_model=AnswerResponse)
+def answer_question(
+    request: AnswerRequest,
+    repo: PaperLibrary = Depends(get_library),
+    service: EvidenceAnswerService = Depends(get_answer_service),
+) -> AnswerResponse:
+    question = request.question.strip()
+    if not question:
+        raise HTTPException(status_code=422, detail="Enter a research question.")
+    try:
+        return service.answer(question, repo.list(), request.retrieval_limit)
+    except AnswerProviderError as exc:
+        code = 503 if "not configured" in str(exc).lower() else 502
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
 
 
 @router.get("/papers/uploads/{filename}")

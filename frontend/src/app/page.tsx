@@ -39,6 +39,21 @@ type PassageHit = {
   source_url: string | null;
 };
 type PassageSearchResponse = { query: string; results: PassageHit[]; semantic_available: boolean; warnings: string[] };
+type EvidenceClaim = { text: string; claim_type: "finding" | "interpretation" | "speculation"; citation_ids: string[] };
+type PaperFinding = { paper_id: string; claims: EvidenceClaim[] };
+type EvidenceCitation = {
+  citation_id: string; passage_id: string; paper_id: string; paper_title: string;
+  authors: string[]; publication_year: number | null; page_number: number | null;
+  section_heading: string | null; source_type: "pdf_passage" | "abstract";
+  exact_text: string; pdf_url: string | null; source_url: string | null;
+};
+type AnswerResponse = {
+  question: string; status: "grounded" | "abstract_based" | "insufficient_evidence";
+  retrieval_mode: "hybrid" | "keyword" | "abstract_keyword" | "none";
+  individual_findings: PaperFinding[]; overall_evidence: EvidenceClaim[];
+  disagreements: EvidenceClaim[]; limitations: EvidenceClaim[];
+  citations: EvidenceCitation[]; warnings: string[];
+};
 
 const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
@@ -96,6 +111,23 @@ function PaperCard({ paper, saved, busy, onAdd, onRemove, onProcess }: {
   );
 }
 
+function ClaimText({ claim, citations }: { claim: EvidenceClaim; citations: EvidenceCitation[] }) {
+  const citationNumbers = new Map(citations.map((citation, index) => [citation.citation_id, index + 1]));
+  return <p className="answer-claim"><span className={`claim-type claim-${claim.claim_type}`}>{claim.claim_type}</span>{claim.text} <span className="claim-citations">{claim.citation_ids.map((id) => {
+    const number = citationNumbers.get(id);
+    return number ? <a key={id} href={`#answer-source-${encodeURIComponent(id)}`} aria-label={`Open citation ${number}`}>[{number}]</a> : null;
+  })}</span></p>;
+}
+
+function CitationCard({ citation, number }: { citation: EvidenceCitation; number: number }) {
+  const pdfHref = citation.pdf_url ? `${citation.pdf_url.startsWith("http") ? "" : apiBase}${citation.pdf_url}${citation.page_number ? `#page=${citation.page_number}` : ""}` : null;
+  return <details className="answer-citation" id={`answer-source-${encodeURIComponent(citation.citation_id)}`}>
+    <summary><span className="citation-number">[{number}]</span><span><strong>{citation.paper_title}</strong><small>{citation.authors.length ? citation.authors.join(", ") : "Authors unavailable"}{citation.publication_year ? ` · ${citation.publication_year}` : ""} · {citation.page_number ? `PDF page ${citation.page_number}` : "Abstract · no PDF page"}</small></span><span className="citation-expand">View source</span></summary>
+    <blockquote>{citation.exact_text}</blockquote>
+    <div className="citation-links">{citation.source_url && <a href={citation.source_url} target="_blank" rel="noreferrer">Original paper ↗</a>}{pdfHref && <a href={pdfHref} target="_blank" rel="noreferrer">{citation.page_number ? `Open PDF at page ${citation.page_number} ↗` : "Open PDF ↗"}</a>}</div>
+  </details>;
+}
+
 export default function Home() {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Paper[]>([]);
@@ -115,6 +147,12 @@ export default function Home() {
   const [passageSearchError, setPassageSearchError] = useState("");
   const [passageWarnings, setPassageWarnings] = useState<string[]>([]);
   const [semanticAvailable, setSemanticAvailable] = useState(false);
+  const [researchQuestion, setResearchQuestion] = useState("");
+  const [answerBusy, setAnswerBusy] = useState(false);
+  const [answerError, setAnswerError] = useState("");
+  const [answer, setAnswer] = useState<AnswerResponse | null>(null);
+  const [retrievalLimit, setRetrievalLimit] = useState(12);
+  const [questionHistory, setQuestionHistory] = useState<string[]>([]);
   const fileInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -191,6 +229,24 @@ export default function Home() {
     finally { setPassageSearching(false); }
   }
 
+  async function askResearchQuestion(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const question = researchQuestion.trim();
+    if (!question) { setAnswerError("Enter a research question."); return; }
+    setAnswerBusy(true); setAnswerError(""); setAnswer(null);
+    try {
+      const response = await fetch(`${apiBase}/api/v1/papers/answer`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question, retrieval_limit: retrievalLimit }),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      const data = await response.json() as AnswerResponse;
+      setAnswer(data);
+      setQuestionHistory((current) => [question, ...current.filter((item) => item !== question)].slice(0, 5));
+    } catch (error) { setAnswerError(error instanceof Error ? error.message : "Evidence-based answer could not be generated."); }
+    finally { setAnswerBusy(false); }
+  }
+
   async function uploadPdf(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -222,6 +278,36 @@ export default function Home() {
         <div className="content paper-content">
           <div className="eyebrow"><span className="eyebrow-dot"/> RESEARCH COLLECTION <span className="separator">/</span> 01</div>
           <div className="heading-row"><div><h1>Find research papers</h1><p className="subtitle">Search OpenAlex and arXiv. Save useful records to your library.</p></div><button className="outline-button upload-trigger" onClick={() => fileInput.current?.click()} disabled={uploadBusy}>↑ &nbsp;{uploadBusy ? "Uploading…" : "Upload PDF"}</button><input ref={fileInput} className="visually-hidden" type="file" accept="application/pdf,.pdf" onChange={uploadPdf} /></div>
+          <section className="answer-workspace" aria-labelledby="answer-heading">
+            <div className="answer-workspace-heading"><div><span className="answer-kicker">EVIDENCE DESK</span><h2 id="answer-heading">Ask a research question</h2><p>Answers use retrieved passages from your library and show the exact source text behind each claim.</p></div><span className="answer-mark">✳</span></div>
+            <form className="answer-form" onSubmit={askResearchQuestion}>
+              <label htmlFor="research-question">YOUR QUESTION</label>
+              <textarea id="research-question" value={researchQuestion} onChange={(event) => setResearchQuestion(event.target.value)} placeholder="What approaches have researchers used to reduce hallucinations in language models?" maxLength={2000}/>
+              <div className="answer-form-footer"><label htmlFor="retrieval-limit">Evidence passages <select id="retrieval-limit" value={retrievalLimit} onChange={(event) => setRetrievalLimit(Number(event.target.value))}><option value={6}>6</option><option value={12}>12</option><option value={20}>20</option><option value={40}>40</option></select></label><span>Only library evidence is used; no evidence means no generated answer.</span><button className="ask-button" type="submit" disabled={answerBusy}>{answerBusy ? "Reviewing evidence…" : "Answer from papers"}<span>✦</span></button></div>
+            </form>
+            {answerError && <div className="answer-alert" role="alert"><strong>Answer unavailable</strong><span>{answerError}</span></div>}
+            {answerBusy && <div className="answer-loading" role="status"><span className="loading-dot"/> Searching papers and preparing a cited answer…</div>}
+            {answer && <section className="answer-result" aria-live="polite">
+              {answer.warnings.map((warning) => <div className="answer-warning" key={warning}>{warning}</div>)}
+              {answer.status === "insufficient_evidence" ? <div className="answer-insufficient"><strong>There isn’t enough evidence in this library to answer.</strong><span>Try adding or processing relevant full-text PDFs. No general-knowledge answer was generated.</span></div> : <>
+                {answer.status === "abstract_based" && <div className="abstract-banner"><strong>Abstract-based answer</strong><span>Only matching abstracts were available. Full-text findings and page-level passages were not retrieved.</span></div>}
+                <div className="answer-section-block"><div className="answer-section-title"><span>A</span><div><h3>Individual paper findings</h3><p>What each cited paper reports in the retrieved evidence.</p></div></div>
+                  {answer.individual_findings.length ? answer.individual_findings.map((finding) => {
+                    const citation = answer.citations.find((item) => item.paper_id === finding.paper_id);
+                    return <article className="finding-card" key={finding.paper_id}><h4>{citation?.paper_title ?? finding.paper_id}</h4><div className="finding-meta">{citation?.authors.join(", ") || "Authors unavailable"}{citation?.publication_year ? ` · ${citation.publication_year}` : ""}</div>{finding.claims.map((claim, index) => <ClaimText key={`${finding.paper_id}-${index}`} claim={claim} citations={answer.citations}/>)}</article>;
+                  }) : <p className="answer-empty-note">No individual-paper claims passed citation matching.</p>}
+                </div>
+                <div className="answer-section-block overall-block"><div className="answer-section-title"><span>B</span><div><h3>Overall evidence</h3><p>What this retrieved collection supports, with differences and limits.</p></div></div>
+                  {answer.overall_evidence.map((claim, index) => <ClaimText key={`overall-${index}`} claim={claim} citations={answer.citations}/>)}
+                  {!!answer.disagreements.length && <div className="evidence-subsection"><h4>Differences between studies</h4>{answer.disagreements.map((claim, index) => <ClaimText key={`difference-${index}`} claim={claim} citations={answer.citations}/>)}</div>}
+                  {!!answer.limitations.length && <div className="evidence-subsection"><h4>Limitations and uncertainty</h4>{answer.limitations.map((claim, index) => <ClaimText key={`limit-${index}`} claim={claim} citations={answer.citations}/>)}</div>}
+                  {!answer.overall_evidence.length && <p className="answer-empty-note">The retrieved excerpts did not support a collection-level conclusion.</p>}
+                </div>
+                <div className="citation-list"><div className="citation-list-heading"><h3>Source passages</h3><span>IDs matched to retrieved records; inspect the exact text below.</span></div>{answer.citations.map((citation, index) => <CitationCard key={citation.citation_id} citation={citation} number={index + 1}/>)}</div>
+              </>}
+            </section>}
+            {!!questionHistory.length && <div className="question-history"><span>RECENT QUESTIONS</span>{questionHistory.map((question) => <button key={question} onClick={() => setResearchQuestion(question)} type="button">{question}</button>)}</div>}
+          </section>
           {uploadError && <div className="inline-error" role="alert">{uploadError}</div>}
           <form className="search-card" onSubmit={search}>
             <label htmlFor="paper-query">RESEARCH TOPIC, TITLE, OR KEYWORDS</label>
