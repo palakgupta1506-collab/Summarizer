@@ -106,7 +106,34 @@ Backend tests use known PDF fixtures and cover extraction, retrieval, citation c
 4. **Complete:** evidence-grounded question answering, passage citations, separate paper findings and overall evidence, and explicit insufficiency/abstract-only states.
 5. **Complete:** claim-to-passage verification, transparent evidence strength, traceable paper comparisons, and visible agreement/disagreement analysis.
 6. **Complete:** collection-bounded research gaps, reasoned recommendations, evidence-backed relationship maps, conflict context, and literature-review draft export.
-7. Background processing, deployment, and additional research workflows.
+7. **Complete (baseline experiment):** reproducible SciFact claim-evidence training and held-out evaluation. Transformer fine-tuning and manually collected examples remain future work.
+8. Background processing, deployment, and additional research workflows.
+
+## Milestone 7: machine-learning experiment
+
+### Dataset and labels
+
+The pipeline downloads the official AllenAI SciFact release from its S3 release URL and records the archive SHA-256 and source metadata in `backend/ml/data/scifact/manifest.json`. It reads `corpus.jsonl`, `claims_train.jsonl` and `claims_dev.jsonl`; the official test file is not scored because SciFact distributes no gold labels for it. The project uses claim-document pairs. Annotated `SUPPORT` maps to **Supported**, `CONTRADICT` maps to **Contradicted**, and a cited document with no annotated rationale maps to **Insufficient evidence**. The input passage is the full abstract, not only gold rationale sentences, to avoid revealing the answer through rationale selection. Dataset structure and label semantics are described in the [SciFact data guide](https://github.com/allenai/scifact/blob/master/doc/data.md), with benchmark context in the [original paper](https://aclanthology.org/2020.emnlp-main.609/). The official license file distinguishes claims/annotations (CC BY 4.0), the S2ORC abstract corpus (ODC-By 1.0), and code (Apache 2.0); users should consult the [license](https://github.com/allenai/scifact/blob/master/LICENSE.md) before redistribution.
+
+No project-specific manual labels are currently collected (0 of the planned approximately 150). `backend/ml/MANUAL_ANNOTATION_GUIDE.md` documents independent labeling, adjudication, provenance, and a JSONL schema. Examples must be genuinely reviewed by annotators; do not synthesize labels to reach the target.
+
+### Split and reproducibility
+
+The checked-in `backend/ml/config/experiment.json` fixes seed 42, preprocessing, hyperparameters and split proportions. A connected-component grouping over claim IDs and every cited evidence document ID keeps related examples together. GroupShuffleSplit makes approximately 60/20/20 train/validation/test partitions from labeled train+dev examples; leakage checks fail if claim IDs or document IDs cross partitions. Validation is reported separately; hyperparameters were not selected using test metrics. The recorded dataset archive SHA and model artifact SHA identify the inputs and output. Downloaded data and the `.joblib` model are ignored and must be recreated with `python -m app.ml prepare` and `python -m app.ml train`.
+
+### Model, evaluation and observed results
+
+The completed model is a scikit-learn pipeline: TF-IDF word unigrams/bigrams followed by class-weighted multinomial logistic regression. It ran on CPU and took about 1.4 seconds in the recorded environment. SciBERT (`allenai/scibert_scivocab_uncased`) was considered but not run because PyTorch, Transformers and CUDA were unavailable. `python -m app.ml train --compare-llm` can score the existing LLM evaluator on the exact same held-out pairs when credentials are configured; that comparison was not run in the recorded experiment because no API key was available.
+
+Recorded held-out results: the ML classifier has 39.8% accuracy, 0.381 macro-F1, and class F1 scores 0.452 Supported, 0.315 Contradicted, 0.377 Insufficient evidence. A most-frequent `DummyClassifier` has 37.9% accuracy and 0.183 macro-F1, and fails to recognize two classes. The test split contains 102 Supported, 53 Contradicted, and 114 Insufficient evidence pairs (majority/minority ratio 2.15). See `backend/ml/results/latest.json` for precision, recall, confusion matrices, split counts, settings and runtime. These results are a small baseline and are not evidence of production reliability. No confidence is displayed; it is not calibrated.
+
+### Application integration and dashboard
+
+`ClaimEvidenceEvaluator` remains the interface used by citation verification. `CLAIM_EVALUATOR=auto` prefers the trained artifact when installed and uses the existing LLM evaluator as fallback; `llm` selects the existing evaluator and `ml` selects the local model when available. The ML model does not bypass the pre-existing citation-ID and exact-quote validation. If both configured evaluator options fail, the answer remains explicitly unverified or fails visibly. The API exposes the read-only experiment record at `/api/v1/ml-experiment`, and the frontend marks completed training separately from a planned experiment, including class balance, metrics, confusion matrix and whether the local artifact is present.
+
+### Hardware and future labeled examples
+
+The baseline needs Python dependencies in `backend/requirements.txt`, a few MB for the model artifact, and ordinary CPU resources. Transformer fine-tuning needs PyTorch and Transformers plus substantially more memory/time; a GPU is recommended, but no such run is claimed. To add manually reviewed data, follow the annotation guide and schema, preserve source/paper IDs and rationale, adjudicate disagreements, and keep all examples from the same paper in one split. Keep a separate held-out test set untouched during tuning. The current experiment does not merge manual examples and SciFact, and reports no manual annotation statistics beyond zero collected.
 
 ## Limitations and safety boundaries
 

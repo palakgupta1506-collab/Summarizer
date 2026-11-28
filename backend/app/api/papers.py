@@ -13,6 +13,8 @@ from pydantic import BaseModel, Field
 
 from app.documents import PDFProcessingError
 from app.library import PaperLibrary
+from app.ml.dashboard import MLExperimentDashboard, get_ml_experiment_dashboard
+from app.ml.runtime import create_configured_claim_evaluator
 from app.intelligence import (
     ResearchIntelligenceResponse,
     analyze_research_gaps,
@@ -22,7 +24,6 @@ from app.intelligence import (
     recommend_papers,
 )
 from app.embeddings import OpenAIEmbeddingProvider
-from app.evaluation import OpenAIClaimEvidenceEvaluator
 from app.models import LibraryResponse, Paper, PassageListResponse, PassageSearchResponse, PassageView, SearchResponse
 from app.passages import JSONPassageRepository, PassageRepository, PostgresPassageRepository
 from app.providers.arxiv import ArxivProvider
@@ -96,7 +97,7 @@ def get_answer_service(
             configured_limit = int(os.getenv("QA_RETRIEVAL_LIMIT", "12"))
         except ValueError:
             configured_limit = 12
-        evaluator = OpenAIClaimEvidenceEvaluator(client) if os.getenv("OPENAI_API_KEY") else None
+        evaluator = create_configured_claim_evaluator(client)
         yield EvidenceAnswerService(
             search, answer_provider, evidence_evaluator=evaluator,
             retrieval_limit=min(max(configured_limit, 1), 40),
@@ -107,6 +108,11 @@ def get_research_analysis_service():
     with httpx.Client(timeout=httpx.Timeout(60.0)) as client:
         extractor = OpenAIPaperComparisonExtractor(client)
         yield ResearchEvidenceAnalysisService(extractor)
+
+
+@router.get("/ml-experiment", response_model=MLExperimentDashboard)
+def ml_experiment_dashboard() -> MLExperimentDashboard:
+    return get_ml_experiment_dashboard()
 
 
 @router.get("/papers/search", response_model=SearchResponse)

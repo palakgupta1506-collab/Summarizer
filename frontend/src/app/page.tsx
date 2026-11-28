@@ -55,7 +55,7 @@ type AnswerResponse = {
   citations: EvidenceCitation[]; verification_status: "complete" | "unavailable" | "not_applicable";
   verifications: ClaimVerification[]; warnings: string[];
 };
-type SourceAssessment = { source_passage_id: string; classification: "Supported" | "Partially supported" | "Unsupported" | "Contradicted"; explanation: string; confidence_score: null };
+type SourceAssessment = { source_passage_id: string; classification: "Supported" | "Partially supported" | "Unsupported" | "Contradicted" | "Insufficient evidence"; explanation: string; confidence_score: null };
 type ClaimVerification = { claim_text: string; claim_type: EvidenceClaim["claim_type"]; citation_ids: string[]; classification: SourceAssessment["classification"]; explanation: string; source_assessments: SourceAssessment[] };
 type ComparisonField = { value: string; source_passage_id: string | null; citation_id: string | null; page_number: number | null; supporting_quote: string | null };
 type PaperComparison = { paper_id: string; title: string; authors: string[]; publication_year: number | null; source_url: string | null; fields: Record<string, ComparisonField> };
@@ -66,6 +66,8 @@ type ResearchGap = { gap_type: string; title: string; description: string; scope
 type PaperRelationship = { source_paper_id: string; target_paper_id: string; relation_type: string; explanation: string; basis: string; citation_ids: string[] };
 type PaperRecommendation = { paper: Paper; relevance_score: number; reasons: string[]; code: { status: "reported_in_source" | "not_verified"; url: string | null; citation_id: string | null } };
 type ResearchIntelligenceResponse = { question: string; answer: AnswerResponse; analysis: EvidenceAnalysisResponse; gaps: ResearchGap[]; relationships: PaperRelationship[]; recommendations: PaperRecommendation[]; literature_review_markdown: string; draft_notice: string; recommendation_warnings: string[] };
+type MetricBlock = { accuracy?: number; macro_f1?: number; precision_macro?: number; recall_macro?: number; per_class?: Record<string, { precision: number; recall: number; f1: number; support: number }>; confusion_matrix?: { labels: string[]; rows_true_columns_predicted: number[][] } };
+type MLExperimentDashboard = { experiment_status: "planned" | "completed" | string; training_ran: boolean; training_progress: number | null; dataset: Record<string, unknown>; pair_counts: Record<string, number>; claim_counts: Record<string, number>; class_counts: Record<string, Record<string, number>>; class_imbalance: Record<string, { majority_to_minority_ratio: number | null; class_shares: Record<string, number> }>; leakage_check: Record<string, unknown>; config: Record<string, unknown>; trained_model: { name?: string; architecture?: string; training_seconds?: number; validation_metrics?: MetricBlock; held_out_test_metrics?: MetricBlock }; simple_baseline: { name?: string; held_out_test_metrics?: MetricBlock }; llm_baseline: { status?: string; reason?: string; metrics?: MetricBlock }; runtime_model_available: boolean; evaluator_mode: string; warnings: string[] };
 
 const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
@@ -155,6 +157,38 @@ function ResearchReview({ analysis }: { analysis: EvidenceAnalysisResponse }) {
   </section>;
 }
 
+function ConfusionMatrix({ metrics, title }: { metrics?: MetricBlock; title: string }) {
+  const matrix = metrics?.confusion_matrix;
+  if (!matrix) return null;
+  return <div className="experiment-matrix-wrap"><h4>{title}</h4><table className="experiment-matrix"><thead><tr><th>Actual ↓ / Predicted →</th>{matrix.labels.map((label) => <th key={label}>{label}</th>)}</tr></thead><tbody>{matrix.rows_true_columns_predicted.map((row, index) => <tr key={matrix.labels[index]}><th>{matrix.labels[index]}</th>{row.map((value, column) => <td key={`${index}-${column}`}>{value}</td>)}</tr>)}</tbody></table></div>;
+}
+
+function MLExperimentPanel({ data, loading, error }: { data: MLExperimentDashboard | null; loading: boolean; error: string }) {
+  if (loading) return <section className="ml-experiment-panel"><p className="answer-loading"><span className="loading-dot"/> Loading experiment record…</p></section>;
+  if (error) return <section className="ml-experiment-panel"><p className="answer-warning">ML experiment status could not be loaded: {error}</p></section>;
+  if (!data) return null;
+  const trained = data.trained_model.held_out_test_metrics;
+  const baseline = data.simple_baseline.held_out_test_metrics;
+  const llm = data.llm_baseline.metrics;
+  const metric = (value: number | undefined) => value === undefined ? "—" : `${(value * 100).toFixed(1)}%`;
+  const statusText = data.training_ran ? "Experiment completed · training ran" : "Planned · no completed run recorded";
+  return <section className="ml-experiment-panel" id="ml-experiment">
+    <div className="ml-experiment-header"><div><span className="answer-kicker">MACHINE LEARNING EXPERIMENT</span><h2>Scientific claim verification</h2><p>Measured results from SciFact held-out data. A completed experiment is shown separately from a model artifact available for live answers.</p></div><span className={`experiment-state ${data.training_ran ? "experiment-complete" : "experiment-planned"}`}>{statusText}</span></div>
+    {data.warnings.map((warning) => <p className="answer-warning" key={warning}>{warning}</p>)}
+    <div className="experiment-runtime"><strong>Runtime evaluator:</strong> mode <code>{data.evaluator_mode}</code> · trained artifact {data.runtime_model_available ? "available" : "not installed"}. In auto mode, a missing/unusable artifact uses the existing LLM evaluator when credentials are configured.</div>
+    <div className="experiment-stats"><article><span>Dataset</span><strong>{String(data.dataset.dataset ?? "SciFact")}</strong><small>SHA-pinned official release archive</small></article><article><span>Claim/evidence pairs</span><strong>{Object.entries(data.pair_counts).map(([key, value]) => `${key} ${value}`).join(" · ") || "Not run"}</strong><small>Claims: {Object.entries(data.claim_counts).map(([key, value]) => `${key} ${value}`).join(" · ") || "Not recorded"}</small></article><article><span>Leakage checks</span><strong>{data.leakage_check.claim_ids_disjoint && data.leakage_check.document_ids_disjoint ? "Claim and paper IDs separated" : "Not confirmed"}</strong><small>Official unlabeled test set excluded from scoring</small></article></div>
+    <div className="experiment-comparison"><h3>Held-out comparison</h3><div className="experiment-table-scroll"><table><thead><tr><th>Model</th><th>Status</th><th>Accuracy</th><th>Macro precision</th><th>Macro recall</th><th>Macro F1</th></tr></thead><tbody>
+      <tr><th>{data.simple_baseline.name ?? "Majority baseline"}</th><td>{baseline ? "Evaluated" : "Not run"}</td><td>{metric(baseline?.accuracy)}</td><td>{metric(baseline?.precision_macro)}</td><td>{metric(baseline?.recall_macro)}</td><td>{metric(baseline?.macro_f1)}</td></tr>
+      <tr><th>{data.trained_model.name ?? "SciFact classifier"}</th><td>{trained ? "Evaluated" : "Not run"}</td><td>{metric(trained?.accuracy)}</td><td>{metric(trained?.precision_macro)}</td><td>{metric(trained?.recall_macro)}</td><td>{metric(trained?.macro_f1)}</td></tr>
+      <tr><th>Existing LLM evaluator</th><td>{data.llm_baseline.status ?? "Not run"}{data.llm_baseline.reason ? ` · ${data.llm_baseline.reason}` : ""}</td><td>{metric(llm?.accuracy)}</td><td>{metric(llm?.precision_macro)}</td><td>{metric(llm?.recall_macro)}</td><td>{metric(llm?.macro_f1)}</td></tr>
+    </tbody></table></div></div>
+    {data.class_counts.test && <div className="experiment-imbalance"><h3>Test-set class balance</h3><div>{Object.entries(data.class_counts.test).map(([label, count]) => <span key={label}><strong>{count}</strong> {label}</span>)}</div><small>Majority-to-minority ratio: {data.class_imbalance.test?.majority_to_minority_ratio?.toFixed(2) ?? "—"}. Accuracy can hide weak minority-class performance; compare macro F1 and each class score.</small></div>}
+    {trained && <><ConfusionMatrix metrics={trained} title="Trained model · held-out test confusion matrix"/><div className="experiment-class-f1"><h3>Per-class held-out metrics</h3>{Object.entries(trained.per_class ?? {}).map(([label, values]) => <div key={label}><strong>{label}</strong><span>F1 {metric(values.f1)} · Precision {metric(values.precision)} · Recall {metric(values.recall)} · n={values.support}</span></div>)}</div></>}
+    {data.config && <details className="experiment-config"><summary>Reproducibility configuration</summary><pre>{JSON.stringify(data.config, null, 2)}</pre><p>Validation metrics are reported for model inspection; hyperparameters are fixed in the committed config and were not selected using the held-out test set.</p></details>}
+    <p className="experiment-note">This classifier is an experimental abstract-level pair model, not a proof checker. Predictions are not calibrated. Fine-tuned SciBERT and the manually reviewed 150-example set were not run/collected in this environment.</p>
+  </section>;
+}
+
 function RelationshipMap({ relationships, comparisons }: { relationships: PaperRelationship[]; comparisons: PaperComparison[] }) {
   const [selected, setSelected] = useState<string | null>(null);
   const ids = Array.from(new Set(relationships.flatMap((item) => [item.source_paper_id, item.target_paper_id])));
@@ -237,6 +271,9 @@ export default function Home() {
   const [evidenceAnalysis, setEvidenceAnalysis] = useState<EvidenceAnalysisResponse | null>(null);
   const [retrievalLimit, setRetrievalLimit] = useState(12);
   const [questionHistory, setQuestionHistory] = useState<string[]>([]);
+  const [mlDashboard, setMlDashboard] = useState<MLExperimentDashboard | null>(null);
+  const [mlDashboardLoading, setMlDashboardLoading] = useState(true);
+  const [mlDashboardError, setMlDashboardError] = useState("");
   const [intelligenceQuestion, setIntelligenceQuestion] = useState("");
   const [intelligenceBusy, setIntelligenceBusy] = useState(false);
   const [intelligenceError, setIntelligenceError] = useState("");
@@ -256,6 +293,14 @@ export default function Home() {
       })
       .then((data) => setLibrary(data.papers))
       .catch((error: Error) => setLibraryError(error.message));
+  }, []);
+
+  useEffect(() => {
+    fetch(`${apiBase}/api/v1/ml-experiment`)
+      .then(async (response) => { if (!response.ok) throw new Error(await readError(response)); return response.json() as Promise<MLExperimentDashboard>; })
+      .then(setMlDashboard)
+      .catch((error: Error) => setMlDashboardError(error.message))
+      .finally(() => setMlDashboardLoading(false));
   }, []);
 
   async function search(event: FormEvent<HTMLFormElement>) {
@@ -406,6 +451,7 @@ export default function Home() {
         <div className="content paper-content">
           <div className="eyebrow"><span className="eyebrow-dot"/> RESEARCH COLLECTION <span className="separator">/</span> 01</div>
           <div className="heading-row"><div><h1>Find research papers</h1><p className="subtitle">Search OpenAlex and arXiv. Save useful records to your library.</p></div><button className="outline-button upload-trigger" onClick={() => fileInput.current?.click()} disabled={uploadBusy}>↑ &nbsp;{uploadBusy ? "Uploading…" : "Upload PDF"}</button><input ref={fileInput} className="visually-hidden" type="file" accept="application/pdf,.pdf" onChange={uploadPdf} /></div>
+          <MLExperimentPanel data={mlDashboard} loading={mlDashboardLoading} error={mlDashboardError}/>
           <ResearchIntelligencePanel data={intelligence} busy={intelligenceBusy} error={intelligenceError} onSubmit={analyzeCollection} question={intelligenceQuestion} setQuestion={setIntelligenceQuestion} yearFrom={recommendationYearFrom} setYearFrom={setRecommendationYearFrom} yearTo={recommendationYearTo} setYearTo={setRecommendationYearTo} fullTextOnly={recommendationFullTextOnly} setFullTextOnly={setRecommendationFullTextOnly} codeOnly={recommendationCodeOnly} setCodeOnly={setRecommendationCodeOnly} method={recommendationMethod} setMethod={setRecommendationMethod} onExport={exportLiteratureReview}/>
           <section className="answer-workspace" aria-labelledby="answer-heading">
             <div className="answer-workspace-heading"><div><span className="answer-kicker">EVIDENCE DESK</span><h2 id="answer-heading">Ask a research question</h2><p>Answers use retrieved passages from your library and show the exact source text behind each claim.</p></div><span className="answer-mark">✳</span></div>

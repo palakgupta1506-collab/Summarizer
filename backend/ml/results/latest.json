@@ -1,0 +1,299 @@
+{
+  "experiment_status": "completed",
+  "training_ran": true,
+  "dataset": {
+    "dataset": "SciFact",
+    "source_url": "https://scifact.s3-us-west-2.amazonaws.com/release/latest/data.tar.gz",
+    "release_locator": "AllenAI official latest archive; content is pinned by the SHA-256 below",
+    "archive_sha256": "11c621288d41ac144d29b13b0f8503b3820b7d6e8b1f6ff24dff335c196d76be",
+    "source_claim_splits": [
+      "claims_train.jsonl",
+      "claims_dev.jsonl"
+    ],
+    "official_test_used": false,
+    "official_test_note": "SciFact does not release labels for claims_test.jsonl; it was excluded from scoring."
+  },
+  "label_mapping": {
+    "SUPPORT": "Supported",
+    "CONTRADICT": "Contradicted",
+    "cited_doc_without_annotated_evidence": "Insufficient evidence"
+  },
+  "pair_counts": {
+    "train": 740,
+    "validation": 250,
+    "test": 269
+  },
+  "claim_counts": {
+    "train": 659,
+    "validation": 227,
+    "test": 223
+  },
+  "class_counts": {
+    "train": {
+      "Supported": 302,
+      "Contradicted": 166,
+      "Insufficient evidence": 272
+    },
+    "validation": {
+      "Supported": 104,
+      "Contradicted": 46,
+      "Insufficient evidence": 100
+    },
+    "test": {
+      "Supported": 102,
+      "Contradicted": 53,
+      "Insufficient evidence": 114
+    }
+  },
+  "class_imbalance": {
+    "train": {
+      "majority_to_minority_ratio": 1.8193,
+      "class_shares": {
+        "Supported": 0.4081081081081081,
+        "Contradicted": 0.22432432432432434,
+        "Insufficient evidence": 0.3675675675675676
+      }
+    },
+    "validation": {
+      "majority_to_minority_ratio": 2.2609,
+      "class_shares": {
+        "Supported": 0.416,
+        "Contradicted": 0.184,
+        "Insufficient evidence": 0.4
+      }
+    },
+    "test": {
+      "majority_to_minority_ratio": 2.1509,
+      "class_shares": {
+        "Supported": 0.379182156133829,
+        "Contradicted": 0.1970260223048327,
+        "Insufficient evidence": 0.42379182156133827
+      }
+    }
+  },
+  "leakage_check": {
+    "claim_ids_disjoint": true,
+    "document_ids_disjoint": true,
+    "split_document_counts": {
+      "train": 393,
+      "validation": 131,
+      "test": 143
+    }
+  },
+  "config": {
+    "experiment_name": "scifact-claim-evidence-tfidf-logreg-v1",
+    "dataset": "SciFact official release",
+    "dataset_release_url": "https://scifact.s3-us-west-2.amazonaws.com/release/latest/data.tar.gz",
+    "source_splits": [
+      "claims_train.jsonl",
+      "claims_dev.jsonl"
+    ],
+    "official_test_policy": "Do not score claims_test.jsonl because the official release does not provide its labels.",
+    "random_seed": 42,
+    "test_fraction": 0.2,
+    "validation_fraction": 0.2,
+    "grouping_strategy": "Connected components over claim ID and every cited evidence document ID; an entire claim-document component belongs to one partition.",
+    "preprocessing": {
+      "input_template": "claim: {claim} [SEP] evidence: {evidence}",
+      "text_normalization": "Unicode accent stripping and lowercase; sklearn tokenization; no evidence sentences are selected using gold rationales.",
+      "vectorizer": "TF-IDF word unigrams and bigrams"
+    },
+    "model": {
+      "ngram_range": [
+        1,
+        2
+      ],
+      "max_features": 50000,
+      "min_df": 2,
+      "sublinear_tf": true,
+      "architecture": "TfidfVectorizer -> multinomial LogisticRegression",
+      "C": 1.0,
+      "max_iter": 1000,
+      "class_weight": "balanced"
+    },
+    "simple_baseline": "DummyClassifier(strategy=most_frequent)",
+    "metrics": [
+      "accuracy",
+      "macro_precision",
+      "macro_recall",
+      "macro_f1",
+      "per_class_f1",
+      "confusion_matrix"
+    ],
+    "manual_examples": {
+      "target_count": 150,
+      "currently_collected": 0,
+      "policy": "Never generate synthetic labels. Manually adjudicated data remains a separate input and must be grouped by paper before any merge."
+    },
+    "transformer_plan": {
+      "candidate": "allenai/scibert_scivocab_uncased",
+      "status": "not_run",
+      "reason": "PyTorch, Transformers, and a CUDA runtime were not available in the inspected environment."
+    }
+  },
+  "trained_model": {
+    "name": "TF-IDF word-unigram/bigram + class-weighted logistic regression",
+    "architecture": "sparse text vectorizer followed by multinomial logistic regression",
+    "artifact_file": "scifact_tfidf_logreg.joblib",
+    "artifact_sha256": "224140dc6f4053501e80839f87a2518c0124e42bf80954224f9157aada75e868",
+    "training_seconds": 1.394,
+    "validation_metrics": {
+      "accuracy": 0.376,
+      "precision_macro": 0.3770171957671957,
+      "recall_macro": 0.3948049052396878,
+      "macro_f1": 0.38076255430137373,
+      "per_class": {
+        "Supported": {
+          "precision": 0.34285714285714286,
+          "recall": 0.34615384615384615,
+          "f1": 0.3444976076555024,
+          "support": 104
+        },
+        "Contradicted": {
+          "precision": 0.34375,
+          "recall": 0.4782608695652174,
+          "f1": 0.4,
+          "support": 46
+        },
+        "Insufficient evidence": {
+          "precision": 0.4444444444444444,
+          "recall": 0.36,
+          "f1": 0.39779005524861877,
+          "support": 100
+        }
+      },
+      "confusion_matrix": {
+        "labels": [
+          "Supported",
+          "Contradicted",
+          "Insufficient evidence"
+        ],
+        "rows_true_columns_predicted": [
+          [
+            36,
+            31,
+            37
+          ],
+          [
+            16,
+            22,
+            8
+          ],
+          [
+            53,
+            11,
+            36
+          ]
+        ]
+      }
+    },
+    "held_out_test_metrics": {
+      "accuracy": 0.39776951672862454,
+      "precision_macro": 0.39026132018832743,
+      "recall_macro": 0.3886519851237417,
+      "macro_f1": 0.38122033692947993,
+      "per_class": {
+        "Supported": {
+          "precision": 0.39416058394160586,
+          "recall": 0.5294117647058824,
+          "f1": 0.45188284518828453,
+          "support": 102
+        },
+        "Contradicted": {
+          "precision": 0.3090909090909091,
+          "recall": 0.32075471698113206,
+          "f1": 0.3148148148148148,
+          "support": 53
+        },
+        "Insufficient evidence": {
+          "precision": 0.4675324675324675,
+          "recall": 0.3157894736842105,
+          "f1": 0.3769633507853403,
+          "support": 114
+        }
+      },
+      "confusion_matrix": {
+        "labels": [
+          "Supported",
+          "Contradicted",
+          "Insufficient evidence"
+        ],
+        "rows_true_columns_predicted": [
+          [
+            54,
+            19,
+            29
+          ],
+          [
+            24,
+            17,
+            12
+          ],
+          [
+            59,
+            19,
+            36
+          ]
+        ]
+      }
+    }
+  },
+  "simple_baseline": {
+    "name": "most-frequent class (DummyClassifier)",
+    "held_out_test_metrics": {
+      "accuracy": 0.379182156133829,
+      "precision_macro": 0.12639405204460966,
+      "recall_macro": 0.3333333333333333,
+      "macro_f1": 0.18328840970350405,
+      "per_class": {
+        "Supported": {
+          "precision": 0.379182156133829,
+          "recall": 1.0,
+          "f1": 0.5498652291105122,
+          "support": 102
+        },
+        "Contradicted": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 53
+        },
+        "Insufficient evidence": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 114
+        }
+      },
+      "confusion_matrix": {
+        "labels": [
+          "Supported",
+          "Contradicted",
+          "Insufficient evidence"
+        ],
+        "rows_true_columns_predicted": [
+          [
+            102,
+            0,
+            0
+          ],
+          [
+            53,
+            0,
+            0
+          ],
+          [
+            114,
+            0,
+            0
+          ]
+        ]
+      }
+    }
+  },
+  "llm_baseline": {
+    "status": "not_run",
+    "reason": "No LLM comparison was requested or configured."
+  },
+  "confidence_calibration": "Not measured; no confidence values are exposed."
+}

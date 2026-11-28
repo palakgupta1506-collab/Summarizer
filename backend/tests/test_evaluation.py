@@ -10,6 +10,7 @@ from app.evaluation import (
     OpenAIClaimEvidenceEvaluator,
     RawEvidenceCheck,
 )
+from app.ml.runtime import SciFactClaimEvidenceEvaluator
 from app.models import Paper, Passage
 from app.passages import JSONPassageRepository
 from app.qa import EvidenceAnswerService, GeneratedAnswer
@@ -173,3 +174,32 @@ def test_verifier_failure_leaves_support_status_unassigned(tmp_path: Path) -> No
     assert result.verification_status == "unavailable"
     assert result.verifications == []
     assert any("no support labels were assigned" in warning for warning in result.warnings)
+
+
+def test_scifact_three_way_label_survives_existing_citation_pipeline(tmp_path: Path) -> None:
+    repository = JSONPassageRepository(tmp_path / "passages.json")
+    text = "The available evidence does not answer whether the treatment improves survival."
+    repository.replace_for_paper("paper:test", [Passage(
+        passage_id="paper:test:0", paper_id="paper:test", page_number=8, chunk_index=0, text=text,
+    )])
+    paper = Paper(paper_id="paper:test", title="A paper", provider="upload")
+
+    class AnswerModel:
+        def generate(self, question, evidence):
+            return GeneratedAnswer(overall_evidence=[{
+                "text": "The evidence is insufficient to determine the survival effect.",
+                "claim_type": "interpretation", "citation_ids": ["paper:test:0"],
+                "supporting_quotes": {"paper:test:0": "does not answer whether"},
+            }])
+
+    class TrainedModel:
+        def predict(self, inputs):
+            assert len(inputs) == 1
+            return ["Insufficient evidence"]
+
+    result = EvidenceAnswerService(
+        HybridSearchService(repository), AnswerModel(), SciFactClaimEvidenceEvaluator(TrainedModel()),
+    ).answer("Is survival improved?", [paper])
+    assert result.verification_status == "complete"
+    assert result.verifications[0].classification == "Insufficient evidence"
+    assert result.verifications[0].source_assessments[0].source_passage_id == "paper:test:0"

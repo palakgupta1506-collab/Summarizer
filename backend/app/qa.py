@@ -58,7 +58,7 @@ class GeneratedAnswer(BaseModel):
 
 class SourceAssessment(BaseModel):
     source_passage_id: str
-    classification: Literal["Supported", "Partially supported", "Unsupported", "Contradicted"]
+    classification: Literal["Supported", "Partially supported", "Unsupported", "Contradicted", "Insufficient evidence"]
     explanation: str
     confidence_score: None = None
 
@@ -67,7 +67,7 @@ class ClaimVerification(BaseModel):
     claim_text: str
     claim_type: Literal["finding", "interpretation", "speculation"]
     citation_ids: list[str]
-    classification: Literal["Supported", "Partially supported", "Unsupported", "Contradicted"]
+    classification: Literal["Supported", "Partially supported", "Unsupported", "Contradicted", "Insufficient evidence"]
     explanation: str
     source_assessments: list[SourceAssessment]
 
@@ -341,6 +341,8 @@ def _combine_source_assessments(claim: EvidenceClaim, assessments: list[SourceAs
         classification = "Contradicted"
     elif labels == {"Unsupported"}:
         classification = "Unsupported"
+    elif labels == {"Insufficient evidence"}:
+        classification = "Insufficient evidence"
     else:
         classification = "Partially supported"
     explanations = "; ".join(

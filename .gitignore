@@ -9,6 +9,8 @@ __pycache__/
 venv/
 backend/data/
 backend/uploads/
+/backend/ml/data/
+/backend/ml/artifacts/
 .env
 .env.*
 !.env.example

@@ -27,7 +27,7 @@ class EvidenceCheckInput(BaseModel):
 
 
 class RawEvidenceCheck(BaseModel):
-    classification: Literal["Supported", "Partially supported", "Unsupported", "Contradicted"]
+    classification: Literal["Supported", "Partially supported", "Unsupported", "Contradicted", "Insufficient evidence"]
     explanation: str = Field(min_length=1)
 
 

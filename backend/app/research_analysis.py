@@ -245,7 +245,7 @@ def assess_evidence_strength(answer: AnswerResponse, comparisons: Sequence[Paper
     abstract = [item for item in citations if item.source_type == "abstract"]
     source_assessments = [item for verification in answer.verifications for item in verification.source_assessments]
     counts = {label: sum(item.classification == label for item in source_assessments) for label in (
-        "Supported", "Partially supported", "Unsupported", "Contradicted",
+        "Supported", "Partially supported", "Unsupported", "Contradicted", "Insufficient evidence",
     )}
     fulltext_papers = {item.paper_id for item in fulltext}
     comparisons_by_id = {item.paper_id: item for item in comparisons}
@@ -258,7 +258,7 @@ def assess_evidence_strength(answer: AnswerResponse, comparisons: Sequence[Paper
     directly_comparable = _has_comparable_setup(relevant_comparisons)
     reasons = [
         f"Full-text evidence: {len(fulltext_papers)} paper(s); {len({item.paper_id for item in abstract})} abstract-only record(s).",
-        f"Claim-to-passage checks: {counts['Supported']} supported, {counts['Partially supported']} partial, {counts['Unsupported']} unsupported, {counts['Contradicted']} contradicted.",
+        f"Claim-to-passage checks: {counts['Supported']} supported, {counts['Partially supported']} partial, {counts['Unsupported']} unsupported, {counts['Insufficient evidence']} insufficient-evidence, {counts['Contradicted']} contradicted.",
         f"Study design visibility: method details reported for {method_reported}/{len(relevant_comparisons)} full-text paper(s); this does not independently grade study quality.",
         f"Sample and dataset context: sample/population reported for {sample_reported}/{len(relevant_comparisons)} and dataset for {dataset_reported}/{len(relevant_comparisons)} full-text paper(s).",
         f"Comparability: evaluation metrics reported for {metrics_reported}/{len(relevant_comparisons)}; shared setup dimensions {'are' if directly_comparable else 'are not established'} in the extracted fields.",
@@ -268,7 +268,7 @@ def assess_evidence_strength(answer: AnswerResponse, comparisons: Sequence[Paper
     factors = {
         "study_design": f"Method detail coverage {method_reported}/{len(relevant_comparisons)}; design quality itself is not formally graded.",
         "consistency": f"{counts['Contradicted']} cited passage(s) contradict claims; {counts['Partially supported']} are partial.",
-        "directness": f"{counts['Supported']} passage(s) directly support claims; {counts['Unsupported']} do not support them.",
+        "directness": f"{counts['Supported']} passage(s) directly support claims; {counts['Unsupported'] + counts['Insufficient evidence']} are unsupported or insufficient.",
         "sample_dataset_limits": f"Sample/population {sample_reported}/{len(relevant_comparisons)}; dataset {dataset_reported}/{len(relevant_comparisons)}.",
         "comparability": "Reported setups share key values." if directly_comparable else "The retrieved fields do not establish comparable experimental setups.",
         "full_text": f"{len(fulltext_papers)} full-text paper(s), {len({item.paper_id for item in abstract})} abstract-only record(s).",

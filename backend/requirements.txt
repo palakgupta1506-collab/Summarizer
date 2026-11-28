@@ -5,3 +5,5 @@ python-multipart>=0.0.9,<1.0
 PyMuPDF>=1.24,<2.0
 psycopg[binary]>=3.2,<4.0
 pgvector>=0.4,<1.0
+scikit-learn>=1.5,<2.0
+joblib>=1.4,<2.0

@@ -6,6 +6,8 @@ An evidence-first research assistant for discovering academic papers, collecting
 
 Milestone 1 created the Next.js frontend and FastAPI service. Milestone 2 added live OpenAlex and arXiv discovery, a persistent paper library, and manual PDF uploads. Milestone 3 added page-aware PDF text extraction and hybrid passage search. Milestone 4 added evidence-grounded question answering. Milestone 5 adds claim-support checks, transparent evidence-strength reasoning, and a source-linked paper comparison table. Milestone 6 adds collection-bounded gap analysis, paper recommendations, evidence-backed relationships, conflict context, and an editable literature review draft.
 
+Milestone 7 adds an actual SciFact machine-learning experiment: a trained TF-IDF + logistic-regression claim/evidence classifier, a grouped held-out evaluation, and a dashboard. It is a modest baseline, not a transformer or a claim of research-grade reliability.
+
 ## Architecture
 
 ```text
@@ -69,6 +71,7 @@ Open http://localhost:3000. The API documentation is at http://localhost:8000/do
 - `OPENAI_API_KEY` enables real embeddings for semantic search. The default `OPENAI_EMBEDDING_MODEL` is `text-embedding-3-small`. Without a key, keyword search remains available and the UI reports semantic search as unavailable. Passage text and queries are sent to the configured embeddings service when enabled.
 - The same `OPENAI_API_KEY` enables evidence-grounded answer generation through the OpenAI Responses API. `OPENAI_CHAT_MODEL` selects the answer model (default `gpt-6.2-astra`), and `QA_RETRIEVAL_LIMIT` sets the default passage limit (1–40, default 12). Missing credentials or provider errors return a visible error; the app never falls back to an uncited general answer.
 - `OPENAI_VERIFICATION_MODEL` optionally selects the model used for claim-support verification and paper-field extraction. It defaults to `OPENAI_CHAT_MODEL`. Verification is a prompted LLM baseline, not a trained or calibrated classifier; no confidence score is shown.
+- `CLAIM_EVALUATOR=auto|ml|llm` selects claim evaluation. `auto` loads the local SciFact model when its artifact exists, then falls back to the LLM evaluator. `ml` requests the local classifier, while a missing model uses the configured LLM fallback. The trained artifact is deliberately Git-ignored; after installation, set `SCIFACT_MODEL_PATH` to its path. Exact quote matching and citation-ID checks still run before semantic evaluation.
 - `DATABASE_URL` is optional. Set it to a PostgreSQL connection string to enable the pgvector passage store. The app applies numbered SQL migrations on startup and requires permission to install PostgreSQL's `vector` extension. Leave it empty for the local JSON passage store. The paper library remains JSON-backed in this milestone.
 
 ## Search and PDF behavior
@@ -76,6 +79,12 @@ Open http://localhost:3000. The API documentation is at http://localhost:8000/do
 Uploaded PDFs are checked and processed with PyMuPDF. Extractable text is divided into overlapping chunks that retain the paper ID, physical one-based PDF page number, PDF page label when available, section heading when detected, and chunk index. Search results link to the original uploaded PDF at the cited page.
 
 Keyword retrieval uses BM25-style scoring in local JSON storage or PostgreSQL full-text search. When real vectors exist, semantic retrieval is combined with keyword results using reciprocal-rank fusion. No placeholder embeddings are generated. Pages with little extractable text and embedded image content are flagged as possibly scanned. OCR is not implemented; the interface says so and indexes other text pages if available.
+
+## Milestone 7: claim verification experiment
+
+The reproducible dataset and training instructions are in [docs/architecture.md](docs/architecture.md#milestone-7-machine-learning-experiment). Run `cd backend; python -m app.ml prepare` to fetch the official SciFact archive and write a SHA-256 manifest, then `python -m app.ml train` to train/evaluate and record `backend/ml/results/latest.json`. The corpus and trained model artifact are local and ignored by Git. SciFact train/dev annotations are used; its official test labels are hidden, so the project makes a separate seeded train/validation/held-out-test split from labeled train+dev pairs, grouping connected claims and cited papers to prevent cross-split leakage. The experiment currently has 740 train, 250 validation, and 269 test pairs; no manually labeled project examples have been collected. The optional 150-example target is only a future collection goal, not fake data.
+
+The first completed model is a CPU-friendly TF-IDF word unigram/bigram vectorizer followed by class-weighted multinomial logistic regression. It achieved 39.8% held-out accuracy and 0.381 macro-F1; the most-frequent baseline achieved 37.9% accuracy and 0.183 macro-F1. The evaluation is small and has class imbalance; this does not establish dependable scientific verification. The existing LLM evaluator comparison was not run because no API key was available. Confidence is not shown or calibrated. See the architecture guide for SciFact label mapping, source license notes, manual annotation protocol, resource requirements, and limitations.
 
 Key routes include `GET /api/v1/papers/search?q=...`, `GET/POST /api/v1/papers/library`, `DELETE /api/v1/papers/library/{paper_id}`, `POST /api/v1/papers/upload`, `POST /api/v1/papers/library/{paper_id}/process`, `GET /api/v1/papers/library/{paper_id}/passages`, `GET /api/v1/papers/passages/search?q=...`, `POST /api/v1/papers/answer`, `POST /api/v1/papers/evidence-analysis`, and `GET /api/v1/papers/uploads/{filename}`.
 
