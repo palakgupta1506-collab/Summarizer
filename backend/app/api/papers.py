@@ -13,6 +13,14 @@ from pydantic import BaseModel, Field
 
 from app.documents import PDFProcessingError
 from app.library import PaperLibrary
+from app.intelligence import (
+    ResearchIntelligenceResponse,
+    analyze_research_gaps,
+    build_literature_review,
+    build_relationships,
+    find_repository_link,
+    recommend_papers,
+)
 from app.embeddings import OpenAIEmbeddingProvider
 from app.evaluation import OpenAIClaimEvidenceEvaluator
 from app.models import LibraryResponse, Paper, PassageListResponse, PassageSearchResponse, PassageView, SearchResponse
@@ -224,6 +232,14 @@ class AnswerRequest(BaseModel):
     retrieval_limit: int = Field(default=12, ge=1, le=40)
 
 
+class ResearchIntelligenceRequest(AnswerRequest):
+    year_from: int | None = Field(default=None, ge=1900, le=2100)
+    year_to: int | None = Field(default=None, ge=1900, le=2100)
+    full_text_only: bool = False
+    code_only: bool = False
+    method: str | None = Field(default=None, max_length=100)
+
+
 @router.post("/papers/answer", response_model=AnswerResponse)
 def answer_question(
     request: AnswerRequest,
@@ -256,6 +272,58 @@ def analyze_research_evidence(
     except AnswerProviderError as exc:
         code = 503 if "not configured" in str(exc).lower() else 502
         raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+
+@router.post("/papers/research-intelligence", response_model=ResearchIntelligenceResponse)
+def research_intelligence(
+    request: ResearchIntelligenceRequest,
+    repo: PaperLibrary = Depends(get_library),
+    passage_repo: PassageRepository = Depends(get_passage_repository),
+    answer_service: EvidenceAnswerService = Depends(get_answer_service),
+    analysis_service: ResearchEvidenceAnalysisService = Depends(get_research_analysis_service),
+    search_service: PaperSearchService = Depends(get_search_service),
+) -> ResearchIntelligenceResponse:
+    question = request.question.strip()
+    if not question:
+        raise HTTPException(status_code=422, detail="Enter a research question.")
+    papers = repo.list()
+    try:
+        answer = answer_service.answer(question, papers, request.retrieval_limit)
+        analysis = analysis_service.analyze(answer, papers)
+    except AnswerProviderError as exc:
+        code = 503 if "not configured" in str(exc).lower() else 502
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+    warnings: list[str] = []
+    try:
+        discovered = search_service.search(question, limit=30)
+    except SearchUnavailable as exc:
+        discovered = SearchResponse(query=question, papers=[], providers_searched=[], provider_errors={})
+        warnings.append(f"Paper recommendations are unavailable because discovery sources failed: {exc}")
+    code_urls: dict[str, tuple[str, str]] = {}
+    for paper in [*papers, *discovered.papers]:
+        if not paper.uploaded_filename:
+            continue
+        try:
+            for passage in passage_repo.get_for_paper(paper.paper_id):
+                code_url = find_repository_link(passage.text)
+                if code_url:
+                    code_urls[paper.paper_id] = (code_url, passage.passage_id)
+                    break
+        except Exception:
+            continue
+    gaps = analyze_research_gaps(answer, analysis)
+    recommendations = recommend_papers(
+        discovered, question, year_from=request.year_from, year_to=request.year_to,
+        full_text_only=request.full_text_only, method=request.method, code_only=request.code_only, code_urls=code_urls,
+    )
+    return ResearchIntelligenceResponse(
+        question=question, answer=answer, analysis=analysis,
+        gaps=gaps,
+        relationships=build_relationships(answer, analysis), recommendations=recommendations,
+        literature_review_markdown=build_literature_review(question, answer, gaps),
+        recommendation_warnings=warnings + [f"{name}: {message}" for name, message in discovered.provider_errors.items()],
+    )
 
 
 @router.get("/papers/uploads/{filename}")

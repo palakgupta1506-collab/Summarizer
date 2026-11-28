@@ -35,6 +35,7 @@ backend/app/
   qa.py                evidence retrieval, answer provider, quote checks, claim verification orchestration
   evaluation.py        replaceable claim-to-passage evaluator protocol and OpenAI baseline
   research_analysis.py source-verified paper field extraction and transparent strength rubric
+  intelligence.py      collection-scoped gaps, live recommendations, relationships, and review draft export
 backend/migrations/    numbered PostgreSQL schema migrations
 frontend/src/app/      discovery, library, processing state, passage search
 ```
@@ -81,9 +82,21 @@ The evidence-strength rubric is deterministic and exposes its factor coverage an
 
 No custom model has been trained. A replacement can implement `ClaimEvidenceEvaluator`. For SciFact and future project annotations, store separate train/validation/test JSONL files outside version control. Each row needs a claim, exact evidence passage, project label, rationale, source/paper ID, and split provenance. Keep papers and near-duplicate claims grouped within one split to avoid leakage. Train only on training data, choose settings on validation, and evaluate once on held-out test. Report macro-F1, per-label precision/recall/F1, confusion matrix, and evidence/rationale quality. If confidence is later exposed, measure calibration on a separate held-out calibration partition first. Never commit credentials or private PDFs alongside labels.
 
+## Advanced research intelligence
+
+`POST /api/v1/papers/research-intelligence` orchestrates existing hybrid QA and evidence analysis, then adds collection intelligence. Gap cards point to IDs from cited answer passages, paper fields remain source-checked by the comparison extractor, and every relationship edge carries citations. Gaps are tagged `current_collection`; they are not claims of field-wide novelty.
+
+Gap rules use traceable signals: partially supported or unsupported claims become follow-up questions; uncommon extracted methods/datasets become limited-coverage suggestions; a missing method–dataset pairing is suggested only if both values were observed separately in the compared subset; and recurring limitations are grouped when normalized extracted text matches. Missing comparison fields create a collection-coverage card and warn that the information may exist elsewhere in a paper. These are exploratory prompts, not proof of novelty.
+
+Recommendations use existing OpenAlex/arXiv adapters. An explainable token-overlap score ranks each question against title/abstract text; optional year bounds, full-text metadata, method substring, and paper-reports-code-link filters narrow results. The score is not research quality. A GitHub/GitLab link is returned only when the paper's indexed text cites a repository URL. The destination's current availability and contents are not independently checked, and missing links are unknown.
+
+Relationship edges derive from source-checked objective/method/dataset fields, reported setup differences, or cross-paper agreement/disagreement claims that pass citation checks and semantic verification. A topic match alone never creates agreement. Conflict cards show the cited papers' reported methods, models, datasets, samples, metrics, and limitations; these contextual differences are not asserted as causes of conflicting results.
+
+The Markdown literature review is assembled from surviving cited claims and only papers referenced by those claims. It includes a research question, individual findings, cross-paper synthesis, agreement/disagreement, limitations, collection gaps, and source-linked references. It is labeled as an editable draft requiring researcher verification, not a systematic review.
+
 ## Tests
 
-Backend tests use fixture PDFs with known metadata/text/page numbers and an image-only scanned fixture. They test extraction, page retention, scan status, chunk boundaries and overlap, duplicate and invalid uploads, library cleanup, keyword and semantic retrieval, embedding parsing, multi-paper answers, abstract-only labels, missing evidence/credentials, provider failures, citation mapping, rejection of fabricated IDs, all four claim-support labels, comparison quote/passage mapping, missing metadata, comparability, and strength thresholds. HTTPX `MockTransport` supplies OpenAlex, arXiv, embedding, answer, verification, and comparison responses; tests need no live API or database server.
+Backend tests use known PDF fixtures and cover extraction, retrieval, citation checks, comparison, and evidence-strength thresholds. Intelligence tests cover collection-scoped gaps, sparse/repeated coverage, missing pairings, recommendation filters/relevance/code provenance, relationship gates, contradiction mapping, missing metadata, and reference-safe Markdown export. External provider and model responses are mocked; tests require no live API or database.
 
 ## Phases
 
@@ -92,7 +105,8 @@ Backend tests use fixture PDFs with known metadata/text/page numbers and an imag
 3. **Complete:** PDF extraction, scan detection, page-aware chunking, keyword and optional semantic retrieval, optional PostgreSQL passage store.
 4. **Complete:** evidence-grounded question answering, passage citations, separate paper findings and overall evidence, and explicit insufficiency/abstract-only states.
 5. **Complete:** claim-to-passage verification, transparent evidence strength, traceable paper comparisons, and visible agreement/disagreement analysis.
-6. Background processing, deployment, and advanced research workflows.
+6. **Complete:** collection-bounded research gaps, reasoned recommendations, evidence-backed relationship maps, conflict context, and literature-review draft export.
+7. Background processing, deployment, and additional research workflows.
 
 ## Limitations and safety boundaries
 

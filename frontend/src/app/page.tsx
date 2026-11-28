@@ -62,6 +62,10 @@ type PaperComparison = { paper_id: string; title: string; authors: string[]; pub
 type EvidenceStrength = { rating: "Strong" | "Moderate" | "Limited" | "Insufficient" | null; status: "evaluated" | "unavailable"; reasons: string[]; factors: Record<string, string>; disclaimer: string };
 type ComparabilityNote = { paper_ids: string[]; note: string; citation_ids: string[] };
 type EvidenceAnalysisResponse = { answer: AnswerResponse; evidence_strength: EvidenceStrength; paper_comparisons: PaperComparison[]; comparison_status: "complete" | "unavailable" | "not_applicable"; comparability_notes: ComparabilityNote[]; warnings: string[] };
+type ResearchGap = { gap_type: string; title: string; description: string; scope: "current_collection"; paper_ids: string[]; citation_ids: string[]; limitation: string };
+type PaperRelationship = { source_paper_id: string; target_paper_id: string; relation_type: string; explanation: string; basis: string; citation_ids: string[] };
+type PaperRecommendation = { paper: Paper; relevance_score: number; reasons: string[]; code: { status: "reported_in_source" | "not_verified"; url: string | null; citation_id: string | null } };
+type ResearchIntelligenceResponse = { question: string; answer: AnswerResponse; analysis: EvidenceAnalysisResponse; gaps: ResearchGap[]; relationships: PaperRelationship[]; recommendations: PaperRecommendation[]; literature_review_markdown: string; draft_notice: string; recommendation_warnings: string[] };
 
 const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
@@ -151,6 +155,62 @@ function ResearchReview({ analysis }: { analysis: EvidenceAnalysisResponse }) {
   </section>;
 }
 
+function RelationshipMap({ relationships, comparisons }: { relationships: PaperRelationship[]; comparisons: PaperComparison[] }) {
+  const [selected, setSelected] = useState<string | null>(null);
+  const ids = Array.from(new Set(relationships.flatMap((item) => [item.source_paper_id, item.target_paper_id])));
+  const x = (index: number) => 50 + (index * 600) / Math.max(ids.length - 1, 1);
+  const y = (index: number) => index % 2 ? 235 : 105;
+  const colors: Record<string, string> = { similar_objective: "#72947b", similar_method: "#8e9b69", shared_dataset: "#7991a0", agreement: "#4f8b64", contradiction: "#bd7469", different_conditions: "#b18d5c" };
+  const selectedPaper = comparisons.find((item) => item.paper_id === selected);
+  return <div className="relationship-map-wrap">
+    {ids.length > 0 ? <svg className="relationship-map" viewBox="0 0 700 310" role="img" aria-label="Map of evidence-supported relationships between papers">
+      {relationships.map((edge, index) => { const first = ids.indexOf(edge.source_paper_id); const second = ids.indexOf(edge.target_paper_id); return <g key={`${edge.relation_type}-${index}`}><line x1={x(first)} y1={y(first)} x2={x(second)} y2={y(second)} stroke={colors[edge.relation_type] ?? "#89958d"} strokeWidth="2" strokeOpacity=".65"><title>{edge.relation_type.replaceAll("_", " ")}: {edge.explanation}</title></line></g>; })}
+      {ids.map((id, index) => <g key={id} role="button" tabIndex={0} aria-label={`Select ${comparisons.find((item) => item.paper_id === id)?.title ?? id}`} onClick={() => setSelected(id)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") setSelected(id); }} className={`relationship-node ${selected === id ? "node-selected" : ""}`}><circle cx={x(index)} cy={y(index)} r="21"/><text x={x(index)} y={y(index) + 4} textAnchor="middle">{index + 1}</text><text className="relationship-node-title" x={x(index)} y={y(index) + 38} textAnchor="middle">{(comparisons.find((item) => item.paper_id === id)?.title ?? id).slice(0, 28)}</text></g>)}
+    </svg> : <p className="intelligence-empty">No source-verified relationships were found in these passages. Shared topic alone is not treated as agreement.</p>}
+    <div className="relationship-legend">{Object.entries(colors).map(([key, color]) => <span key={key}><i style={{ backgroundColor: color }}/>{key.replaceAll("_", " ")}</span>)}</div>
+    {selectedPaper && <p className="selected-paper-note">Selected: <strong>{selectedPaper.title}</strong></p>}
+    <div className="relationship-explanations">{relationships.filter((item) => !selected || item.source_paper_id === selected || item.target_paper_id === selected).map((item, index) => <article key={`${item.source_paper_id}-${item.target_paper_id}-${item.relation_type}-${index}`}><strong>{item.relation_type.replaceAll("_", " ")}</strong><p>{item.explanation}</p><div>{item.citation_ids.map((id) => <a key={id} href={`#answer-source-${encodeURIComponent(id)}`}>Open source passage ↗</a>)}</div></article>)}</div>
+  </div>;
+}
+
+function ResearchIntelligencePanel({ data, busy, error, onSubmit, question, setQuestion, yearFrom, setYearFrom, yearTo, setYearTo, fullTextOnly, setFullTextOnly, codeOnly, setCodeOnly, method, setMethod, onExport }: {
+  data: ResearchIntelligenceResponse | null; busy: boolean; error: string; onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  question: string; setQuestion: (value: string) => void; yearFrom: string; setYearFrom: (value: string) => void;
+  yearTo: string; setYearTo: (value: string) => void; fullTextOnly: boolean; setFullTextOnly: (value: boolean) => void;
+  codeOnly: boolean; setCodeOnly: (value: boolean) => void; method: string; setMethod: (value: string) => void; onExport: () => void;
+}) {
+  return <section className="intelligence-dashboard" id="intelligence">
+    <div className="intelligence-header"><div><span className="answer-kicker">COLLECTION INTELLIGENCE</span><h2>Find gaps and research connections</h2><p>Analysis is limited to indexed evidence in your library. Gaps describe this collection, not the whole field.</p></div><span className="intelligence-mark">⌘</span></div>
+    <form className="intelligence-form" onSubmit={onSubmit}>
+      <label htmlFor="intelligence-question">RESEARCH QUESTION</label><textarea id="intelligence-question" value={question} onChange={(event) => setQuestion(event.target.value)} maxLength={2000} placeholder="What evidence gaps remain for retrieval-based hallucination reduction?"/>
+      <div className="intelligence-filters"><label>From year<input type="number" min="1900" max="2100" value={yearFrom} onChange={(event) => setYearFrom(event.target.value)} placeholder="Any"/></label><label>To year<input type="number" min="1900" max="2100" value={yearTo} onChange={(event) => setYearTo(event.target.value)} placeholder="Any"/></label><label>Method contains<input value={method} onChange={(event) => setMethod(event.target.value)} placeholder="e.g. retrieval"/></label><label className="intelligence-check"><input type="checkbox" checked={fullTextOnly} onChange={(event) => setFullTextOnly(event.target.checked)}/> Full text available</label><label className="intelligence-check"><input type="checkbox" checked={codeOnly} onChange={(event) => setCodeOnly(event.target.checked)}/> Paper reports code link</label><button className="ask-button" type="submit" disabled={busy}>{busy ? "Analyzing collection…" : "Analyze research"}<span>✦</span></button></div>
+    </form>
+    {error && <div className="answer-alert" role="alert"><strong>Research analysis unavailable</strong><span>{error}</span></div>}
+    {busy && <div className="answer-loading" role="status"><span className="loading-dot"/> Reviewing indexed studies and discovering related papers…</div>}
+    {data && <div className="intelligence-results">
+      {data.recommendation_warnings.map((warning) => <div className="answer-warning" key={warning}>{warning}</div>)}
+      <section className="intel-section"><div className="intel-title"><span>01</span><div><h3>Research gaps in this collection</h3><p>Each suggestion is linked to supporting evidence and carries a scope limitation.</p></div></div>
+        {data.gaps.length ? <div className="gap-grid">{data.gaps.map((gap, index) => <article className="gap-card" key={`${gap.gap_type}-${index}`}><span className="gap-type">{gap.gap_type.replaceAll("_", " ")}</span><h4>{gap.title}</h4><p>{gap.description}</p><small>{gap.limitation}</small><div>{gap.citation_ids.map((id) => <a key={id} href={`#answer-source-${encodeURIComponent(id)}`}>Evidence ↗</a>)}</div></article>)}</div> : <p className="intelligence-empty">No grounded gap suggestions were found for the returned evidence.</p>}
+      </section>
+      <section className="intel-section"><div className="intel-title"><span>02</span><div><h3>Paper recommendations</h3><p>Live results ranked by question-term overlap; filters shown above. Code links are shown only when indexed paper text cites a repository URL.</p></div></div>
+        {data.recommendations.length ? <div className="recommendation-list">{data.recommendations.map((item) => <article key={item.paper.paper_id}><div><span className="recommendation-score">{Math.round(item.relevance_score * 100)}% term overlap</span><h4>{item.paper.title}</h4><p>{item.paper.authors.length ? item.paper.authors.join(", ") : "Authors unavailable"}{item.paper.publication_year ? ` · ${item.paper.publication_year}` : " · Year unavailable"}</p><ul>{item.reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul></div><div className="recommendation-links">{item.paper.source_url && <a href={item.paper.source_url} target="_blank" rel="noreferrer">Original paper ↗</a>}{item.paper.pdf_url && <a href={item.paper.pdf_url} target="_blank" rel="noreferrer">PDF ↗</a>}{item.code.status === "reported_in_source" && item.code.url ? <a href={item.code.url} target="_blank" rel="noreferrer">Repository link in paper ↗</a> : <span>Code link not found</span>}</div></article>)}</div> : <p className="intelligence-empty">No discovery results matched the question and selected filters.</p>}
+      </section>
+      <section className="intel-section"><div className="intel-title"><span>03</span><div><h3>Research relationship map</h3><p>Edges are based on cited paper fields or independently verified cross-paper claims.</p></div></div><RelationshipMap relationships={data.relationships} comparisons={data.analysis.paper_comparisons}/></section>
+      <section className="intel-section conflict-section"><div className="intel-title"><span>04</span><div><h3>Study conflicts and conditions</h3><p>Documented explanations are kept separate from possible interpretations.</p></div></div>
+        {data.answer.disagreements.length ? data.answer.disagreements.map((claim, index) => {
+          const citedPaperIds = Array.from(new Set(claim.citation_ids.map((id) => data.answer.citations.find((item) => item.citation_id === id)?.paper_id).filter((id): id is string => Boolean(id))));
+          const studies = data.analysis.paper_comparisons.filter((paper) => citedPaperIds.includes(paper.paper_id));
+          return <article className="conflict-card" key={`${index}-${claim.text}`}><strong>Reported disagreement</strong><p>{claim.text}</p><div>{claim.citation_ids.map((id) => <a key={id} href={`#answer-source-${encodeURIComponent(id)}`}>Source passage ↗</a>)}</div>
+            <div className="conflict-studies">{studies.map((paper) => <section key={paper.paper_id}><h4>{paper.title}</h4>{["method", "model", "dataset", "sample_or_population", "evaluation_metrics", "limitations"].map((key) => { const field = paper.fields[key]; return <p key={key}><strong>{key.replaceAll("_", " ")}:</strong> {field?.value ?? "Not reported"}{field?.citation_id && <a href={`#answer-source-${encodeURIComponent(field.citation_id)}`}> · source page {field.page_number ?? "n/a"}</a>}</p>;})}</section>)}</div>
+            <small>Reported methods, conditions, and limitations above are not assumed to explain the disagreement. Any causal explanation needs explicit support in the papers.</small></article>;
+        }) : <p className="intelligence-empty">No source-verified disagreement was returned for this question.</p>}
+        {data.analysis.comparability_notes.map((note, index) => <article className="condition-note" key={`conditions-${index}`}><p>{note.note}</p><div>{note.citation_ids.map((id) => <a key={id} href={`#answer-source-${encodeURIComponent(id)}`}>Source passage ↗</a>)}</div><small>Possible explanations require explicit support in the papers; this analysis does not infer causes from different setups.</small></article>)}
+      </section>
+      <section className="intel-section export-section"><div className="intel-title"><span>05</span><div><h3>Editable literature review draft</h3><p>{data.draft_notice}</p></div></div><button type="button" className="outline-button" onClick={onExport}>↓ &nbsp;Download Markdown draft</button><details><summary>Preview draft</summary><pre>{data.literature_review_markdown}</pre></details></section>
+    </div>}
+  </section>;
+}
+
 export default function Home() {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Paper[]>([]);
@@ -177,6 +237,15 @@ export default function Home() {
   const [evidenceAnalysis, setEvidenceAnalysis] = useState<EvidenceAnalysisResponse | null>(null);
   const [retrievalLimit, setRetrievalLimit] = useState(12);
   const [questionHistory, setQuestionHistory] = useState<string[]>([]);
+  const [intelligenceQuestion, setIntelligenceQuestion] = useState("");
+  const [intelligenceBusy, setIntelligenceBusy] = useState(false);
+  const [intelligenceError, setIntelligenceError] = useState("");
+  const [intelligence, setIntelligence] = useState<ResearchIntelligenceResponse | null>(null);
+  const [recommendationYearFrom, setRecommendationYearFrom] = useState("");
+  const [recommendationYearTo, setRecommendationYearTo] = useState("");
+  const [recommendationMethod, setRecommendationMethod] = useState("");
+  const [recommendationFullTextOnly, setRecommendationFullTextOnly] = useState(false);
+  const [recommendationCodeOnly, setRecommendationCodeOnly] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -271,6 +340,41 @@ export default function Home() {
     finally { setAnswerBusy(false); }
   }
 
+  async function analyzeCollection(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const question = intelligenceQuestion.trim();
+    if (!question) { setIntelligenceError("Enter a research question to analyze the collection."); return; }
+    if (recommendationYearFrom && recommendationYearTo && Number(recommendationYearFrom) > Number(recommendationYearTo)) {
+      setIntelligenceError("The starting year must be earlier than the ending year."); return;
+    }
+    setIntelligenceBusy(true); setIntelligenceError(""); setIntelligence(null);
+    try {
+      const response = await fetch(`${apiBase}/api/v1/papers/research-intelligence`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          question, retrieval_limit: retrievalLimit,
+          year_from: recommendationYearFrom ? Number(recommendationYearFrom) : null,
+          year_to: recommendationYearTo ? Number(recommendationYearTo) : null,
+          full_text_only: recommendationFullTextOnly, code_only: recommendationCodeOnly,
+          method: recommendationMethod.trim() || null,
+        }),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      const data = await response.json() as ResearchIntelligenceResponse;
+      setIntelligence(data); setAnswer(data.answer); setEvidenceAnalysis(data.analysis);
+      setQuestionHistory((current) => [question, ...current.filter((item) => item !== question)].slice(0, 5));
+    } catch (error) { setIntelligenceError(error instanceof Error ? error.message : "Research intelligence could not be generated."); }
+    finally { setIntelligenceBusy(false); }
+  }
+
+  function exportLiteratureReview() {
+    if (!intelligence) return;
+    const blob = new Blob([intelligence.literature_review_markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a"); anchor.href = url; anchor.download = "literature-review-draft.md";
+    document.body.appendChild(anchor); anchor.click(); anchor.remove(); URL.revokeObjectURL(url);
+  }
+
   async function uploadPdf(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -302,6 +406,7 @@ export default function Home() {
         <div className="content paper-content">
           <div className="eyebrow"><span className="eyebrow-dot"/> RESEARCH COLLECTION <span className="separator">/</span> 01</div>
           <div className="heading-row"><div><h1>Find research papers</h1><p className="subtitle">Search OpenAlex and arXiv. Save useful records to your library.</p></div><button className="outline-button upload-trigger" onClick={() => fileInput.current?.click()} disabled={uploadBusy}>↑ &nbsp;{uploadBusy ? "Uploading…" : "Upload PDF"}</button><input ref={fileInput} className="visually-hidden" type="file" accept="application/pdf,.pdf" onChange={uploadPdf} /></div>
+          <ResearchIntelligencePanel data={intelligence} busy={intelligenceBusy} error={intelligenceError} onSubmit={analyzeCollection} question={intelligenceQuestion} setQuestion={setIntelligenceQuestion} yearFrom={recommendationYearFrom} setYearFrom={setRecommendationYearFrom} yearTo={recommendationYearTo} setYearTo={setRecommendationYearTo} fullTextOnly={recommendationFullTextOnly} setFullTextOnly={setRecommendationFullTextOnly} codeOnly={recommendationCodeOnly} setCodeOnly={setRecommendationCodeOnly} method={recommendationMethod} setMethod={setRecommendationMethod} onExport={exportLiteratureReview}/>
           <section className="answer-workspace" aria-labelledby="answer-heading">
             <div className="answer-workspace-heading"><div><span className="answer-kicker">EVIDENCE DESK</span><h2 id="answer-heading">Ask a research question</h2><p>Answers use retrieved passages from your library and show the exact source text behind each claim.</p></div><span className="answer-mark">✳</span></div>
             <form className="answer-form" onSubmit={askResearchQuestion}>

@@ -4,7 +4,7 @@ An evidence-first research assistant for discovering academic papers, collecting
 
 ## Project status
 
-Milestone 1 created the Next.js frontend and FastAPI service. Milestone 2 added live OpenAlex and arXiv discovery, a persistent paper library, and manual PDF uploads. Milestone 3 added page-aware PDF text extraction and hybrid passage search. Milestone 4 added evidence-grounded question answering. Milestone 5 adds claim-support checks, transparent evidence-strength reasoning, and a source-linked paper comparison table.
+Milestone 1 created the Next.js frontend and FastAPI service. Milestone 2 added live OpenAlex and arXiv discovery, a persistent paper library, and manual PDF uploads. Milestone 3 added page-aware PDF text extraction and hybrid passage search. Milestone 4 added evidence-grounded question answering. Milestone 5 adds claim-support checks, transparent evidence-strength reasoning, and a source-linked paper comparison table. Milestone 6 adds collection-bounded gap analysis, paper recommendations, evidence-backed relationships, conflict context, and an editable literature review draft.
 
 ## Architecture
 
@@ -31,6 +31,7 @@ backend/app/retrieval.py   Keyword, semantic, and hybrid retrieval
 backend/app/qa.py          Evidence-restricted answer provider and citation checks
 backend/app/evaluation.py  Modular claim-to-passage support evaluator
 backend/app/research_analysis.py  Comparison extraction and evidence-strength rules
+backend/app/intelligence.py  Collection gap analysis, recommendations, relationships, and Markdown export
 backend/migrations/        Versioned PostgreSQL schema migrations
 backend/tests/             Mocked integrations and known-text PDF fixtures
 backend/data/              Local library and passages (runtime, Git-ignored)
@@ -78,6 +79,8 @@ Keyword retrieval uses BM25-style scoring in local JSON storage or PostgreSQL fu
 
 Key routes include `GET /api/v1/papers/search?q=...`, `GET/POST /api/v1/papers/library`, `DELETE /api/v1/papers/library/{paper_id}`, `POST /api/v1/papers/upload`, `POST /api/v1/papers/library/{paper_id}/process`, `GET /api/v1/papers/library/{paper_id}/passages`, `GET /api/v1/papers/passages/search?q=...`, `POST /api/v1/papers/answer`, `POST /api/v1/papers/evidence-analysis`, and `GET /api/v1/papers/uploads/{filename}`.
 
+`POST /api/v1/papers/research-intelligence` reuses hybrid retrieval, claim verification, paper comparison, and live OpenAlex/arXiv discovery. It returns evidence-linked candidate gaps, recommendations with year/full-text/method filters, code repository links only when a paper's indexed text reports them, and relationships with explanations and citation IDs. Gaps describe the current collection, not the whole field. The dashboard exports a Markdown literature-review draft from grounded answer claims and actual cited library papers; the draft must be reviewed and edited.
+
 The answer route uses existing hybrid passage search. It checks citation IDs, paper mappings, and exact supporting quotes before showing any claim. The `/api/v1/papers/evidence-analysis` route then evaluates each claim against each cited passage as Supported, Partially supported, Unsupported, or Contradicted. A quote match only proves the quote exists; the separate semantic evaluator can still be wrong, so inspect the linked excerpt and explanation. Individual findings, agreements/disagreements, overall evidence, and comparisons are separate. Comparison fields carry exact source excerpts, passage IDs, and pages; missing values read `Not reported`. Abstract-based answers are labeled and never assigned a PDF page number.
 
 Evidence strength is a transparent rule-based analytical aid based on support labels, full-text availability, reported design details, sample/dataset context, limitations, and comparable setups. Paper count is only a minimum coverage condition and never sufficient by itself. This is not a formal systematic-review grade or proof of truth. If verification or comparison fails, the rating is unavailable rather than guessed.
@@ -94,6 +97,10 @@ Run backend tests with `cd backend; python -m pip install -r requirements-dev.tx
 - The paper library and default passage store use local JSON intended for a single workspace, not concurrent multi-user deployment. The optional PostgreSQL passage adapter is staged and needs a configured PostgreSQL server for runtime verification.
 - Semantic search requires API credentials and service availability. On embedding failure, keyword search remains available with a warning.
 - Claim support and comparison fields use an LLM baseline and may misclassify entailment or omit details. Labels are not calibrated probabilities. The evidence-strength rubric is conservative and coarse, and does not replace expert review.
+- Gap analysis is limited to retrieved papers; repeated limitations are grouped only when extracted wording matches exactly. It cannot establish field-wide novelty or prove that a missing method/dataset pairing has never been published.
+- Recommendation relevance is an explainable title/abstract term-overlap score, not a scholarly quality score. A GitHub/GitLab link means the paper cites a repository URL; the remote repository's current availability and contents are not independently checked. No link means unknown, not that code does not exist.
+- The relationship map uses source-checked comparison fields or verified cross-paper claims. It may miss relationships when metadata is missing and never infers agreement from a shared topic.
+- The exported review is a draft, not a complete systematic review, and requires researcher review.
 
 ## Future labeled evaluator data
 
