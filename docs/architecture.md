@@ -1,61 +1,76 @@
 # Architecture and development plan
 
-## Current request flow
+## Request and data flow
 
-The browser calls versioned FastAPI routes. The search route passes a query to a provider-neutral service, which invokes each configured adapter. OpenAlex JSON and arXiv Atom entries are converted into the same `Paper` model before results reach the UI. A local JSON repository stores saved records and writes replacements atomically. Uploaded PDFs use content-hash storage names and are removed when the corresponding paper leaves the library.
+The Next.js interface calls versioned FastAPI routes. Paper discovery fans out through provider adapters; OpenAlex JSON and arXiv Atom records normalize into a shared `Paper` model. The provider-neutral service deduplicates records and reports partial failures. This adapter boundary supports adding Crossref without changing the UI.
+
+The existing paper library remains an atomic JSON repository. Uploaded PDFs have content-hash filenames. PyMuPDF extracts document metadata and text one page at a time. Each extracted page retains its physical one-based PDF page number and, when present, its PDF page label. A heuristic section detector and overlapping chunker produce passages without crossing page or detected section boundaries. Each passage keeps its paper ID, page, optional section heading, and chunk index.
 
 ```text
-Next.js UI
-   | REST
-FastAPI routes
-   |             \
-Search service    Paper library interface
- |          |          |
-OpenAlex   arXiv     JSON repository now
-                       PostgreSQL later
+Next.js UI → FastAPI
+                ├─ provider search → OpenAlex / arXiv
+                ├─ paper library → existing JSON repository
+                ├─ uploaded PDF → PyMuPDF → page-aware chunks
+                └─ passage repository → JSON or PostgreSQL + pgvector
+                                           ├─ keyword retrieval
+                                           └─ optional real embeddings
 ```
 
 ## Backend modules
 
 ```text
 backend/app/
-  api/papers.py        versioned search, library, upload, and PDF routes
-  providers/base.py    provider protocol and error type
+  api/papers.py        versioned discovery, library, processing, passage, and PDF routes
+  providers/base.py    provider protocol and error types
   providers/openalex.py
   providers/arxiv.py
-  providers/search.py  fan-out, duplicate merging, provider error reporting
-  models.py            normalized paper and response schemas
-  library.py           repository boundary and JSON implementation
+  providers/search.py  provider fan-out, deduplication, partial errors
+  models.py            paper, passage, and response schemas
+  library.py           existing JSON paper-library implementation
+  documents.py         PyMuPDF extraction, scan detection, heading/chunk logic
+  processing.py        processing states, metadata, passage persistence
+  embeddings.py        real OpenAI embeddings adapter
+  passages.py          JSON and optional PostgreSQL passage repositories
+  retrieval.py         keyword/semantic retrieval and rank fusion
+backend/migrations/    numbered PostgreSQL schema migrations
+frontend/src/app/      discovery, library, processing state, passage search
 ```
 
-The provider protocol lets Crossref or Unpaywall be added without changing response models or frontend components. Search uses synchronous HTTPX clients in FastAPI worker threads; the providers do not share API-specific assumptions. OpenAlex accepts an optional `OPENALEX_API_KEY` environment variable. arXiv uses its public Atom API. HTTP calls have a timeout.
+## Processing states and page traceability
 
-## Search behavior and data boundaries
+An uploaded record moves through `not_started`, `processing`, `processed`, `needs_ocr`, or `error`. The upload route processes new PDFs immediately; a process route can retry them. Errors are persisted on the paper record and shown in the interface. PyMuPDF's physical PDF page index is stored as a one-based page number for reliable `#page=N` links. A separate page label is retained if the PDF defines one.
 
-- DOI is the preferred deduplication key. If DOI is unavailable, normalized title and year are used. Merged records preserve the provider list and prefer the record that identifies a full-text location. Exact PDF uploads are deduplicated by content hash; matching filenames alone are not enough to merge separate uploads.
-- A failure from one provider does not hide results from another. The response includes per-provider errors; if every provider fails, the API returns 502. Successful zero-result searches return an empty list.
-- Missing metadata remains missing. The UI labels unavailable fields and displays only source-provided values.
-- `full_text_available` records provider open-access/PDF metadata. It does not mean the application has downloaded or extracted full text. Uploaded files are labeled as uploaded, with extraction deferred to the next milestone.
-- The local JSON repository is a single-workspace development implementation. Its API boundary is intended to be replaced by PostgreSQL for shared/multi-user use.
-- Uploads are limited to 25 MB, checked for `.pdf` extension, media type, and `%PDF-` signature, and stored with random names. The visible title for an upload comes from its filename; author, abstract, DOI, and extracted paper text remain empty until a later processing phase.
+Pages with fewer than 40 non-whitespace extracted characters and embedded image content are flagged as likely scans. This is a heuristic. OCR is not implemented: the status explains that and searchable text from other pages is still indexed. Heading detection is also heuristic, so some sections can be missed or misidentified.
+
+## Persistence and migration stage
+
+The JSON paper library remains the source of paper metadata to avoid breaking Milestone 2. Passage persistence uses a repository boundary. By default it atomically writes `backend/data/passages.json`. If `DATABASE_URL` is configured, the PostgreSQL implementation applies versioned SQL migrations and stores passage text, page metadata, generated English full-text search documents, and 1536-dimensional vectors. Migration `001_create_paper_passages.sql` enables pgvector and creates GIN and HNSW indexes. PostgreSQL currently stores passages only; this is a staged integration, not a full library migration. The runtime database requires PostgreSQL with the pgvector extension available and was not exercised without a server in the development environment.
+
+Local JSON files are for a single developer workspace. They are unsuitable for concurrent multi-user writes. Uploaded papers and runtime indexes are Git-ignored.
+
+## Retrieval
+
+Local keyword search uses BM25-style scoring. PostgreSQL keyword search uses `websearch_to_tsquery` and `ts_rank_cd`. Semantic search is enabled only when `OPENAI_API_KEY` is configured and stored passage vectors are available. `OPENAI_EMBEDDING_MODEL` selects the model, defaulting to `text-embedding-3-small`. The application sends actual passage and query text to the OpenAI embeddings endpoint; no fake production embeddings are generated. Reciprocal-rank fusion combines keyword and semantic rankings. If embeddings are unavailable or the embedding request fails, keyword results remain usable and the API returns a warning.
+
+Search hits join back to saved paper metadata and include title, original PDF URL, passage text, page number, and optional section heading. The API does not return stored embedding arrays.
 
 ## Tests
 
-Provider tests use HTTPX `MockTransport` with controlled OpenAlex JSON and arXiv Atom responses. They cover metadata normalization, abstract reconstruction, direct PDF status, duplicates, partial failures, and no-result/total-failure behavior. Library tests use temporary storage for add, duplicate add, reload, removal, and upload validation. No automated test depends on live research services.
+Backend tests use fixture PDFs with known metadata/text/page numbers and an image-only scanned fixture. They test extraction, page retention, scan status, chunk boundaries and overlap, duplicate and invalid uploads, library cleanup, keyword ranking, semantic ranking, embedding request parsing, and migration indexes. HTTPX `MockTransport` supplies OpenAlex, arXiv, and embedding responses; no test requires a live API or database server.
 
 ## Phases
 
-1. **Complete:** frontend foundation and API health check.
-2. **Complete:** OpenAlex/arXiv discovery, source-linked normalized records, deduplication, local library, manual PDF storage.
-3. PyMuPDF extraction, section/page-aware passages, and explicit abstract-only/full-text analysis.
-4. PostgreSQL persistence, full-text search, embeddings, and hybrid retrieval.
-5. Retrieved-evidence-only answer generation, citation validation, verification labels, and abstention.
-6. Study comparisons, visible disagreement, and transparent evidence strength.
-7. Background processing, deployment, and advanced research workflows.
+1. **Complete:** Next.js/FastAPI foundation and health route.
+2. **Complete:** OpenAlex/arXiv discovery, normalized source-linked records, deduplication, JSON library, PDF upload.
+3. **Complete:** PDF extraction, scan detection, page-aware chunking, keyword and optional semantic retrieval, optional PostgreSQL passage store.
+4. Evidence-grounded answers, citation validation, confidence labels, and abstention.
+5. Paper comparisons, visible disagreements, and evidence quality.
+6. Background processing, deployment, and advanced research workflows.
 
-## Risks and limitations
+## Limitations and safety boundaries
 
-- Provider coverage, metadata quality, rate limits, and open access vary. OpenAlex now expects an API key for routine use; anonymous access is only suitable for limited testing. Configure a key through an environment variable, never source code.
-- Full-text metadata is not proof that a given URL is currently reachable. The UI exposes original links and does not state that papers have been parsed.
-- Local JSON storage is not a multi-user database and can lose updates if multiple application processes write simultaneously. PostgreSQL is required before concurrent deployment.
-- PDF signatures reject common non-PDF files but do not validate every structural aspect of the PDF. PyMuPDF ingestion will add deeper parsing and error handling in the next milestone.
+- A discovered record's full-text link does not mean its file has been fetched or parsed. This milestone processes manually uploaded PDFs only.
+- OCR and automatic PDF downloads are not implemented.
+- Local paper metadata remains JSON-backed even if the optional PostgreSQL passage store is enabled.
+- Scan and section detection are heuristics. Users can inspect original PDFs from page-linked results.
+- External provider and embedding failures are surfaced; missing source metadata stays missing rather than being fabricated.

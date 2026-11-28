@@ -10,9 +10,13 @@ from app.api import papers as paper_api
 from app.api.papers import add_to_library, list_library, remove_from_library, search_papers, upload_paper
 from app.library import PaperLibrary
 from app.models import Paper
+from app.passages import JSONPassageRepository
 from app.providers.arxiv import ArxivProvider
 from app.providers.openalex import OpenAlexProvider
 from app.providers.search import PaperSearchService
+from app.processing import PDFDocumentProcessor
+
+FIXTURE_PDF = Path(__file__).parent / "fixtures" / "known_research.pdf"
 
 
 def test_search_api_merges_mocked_openalex_and_arxiv_results() -> None:
@@ -65,7 +69,9 @@ def test_search_route_empty_and_all_provider_failure_behaviors() -> None:
 
 def test_library_add_remove_and_pdf_upload(tmp_path: Path, monkeypatch) -> None:
     repo = PaperLibrary(tmp_path / "library.json")
+    passage_repo = JSONPassageRepository(tmp_path / "passages.json")
     monkeypatch.setattr(paper_api, "UPLOAD_DIR", tmp_path / "uploads")
+    processor = PDFDocumentProcessor(repo, passage_repo, tmp_path / "uploads")
     item = Paper(
         paper_id="arxiv:2401.00001", title="A paper", authors=["A. Author"], abstract="A summary",
         publication_year=2024, source_url="https://arxiv.org/abs/2401.00001",
@@ -77,23 +83,44 @@ def test_library_add_remove_and_pdf_upload(tmp_path: Path, monkeypatch) -> None:
     assert len(list_library(repo).papers) == 1
 
     with pytest.raises(HTTPException) as invalid:
-        upload_paper(UploadFile(filename="notes.txt", file=BytesIO(b"not pdf")), repo)
+        upload_paper(UploadFile(filename="notes.txt", file=BytesIO(b"not pdf")), repo, processor)
     assert invalid.value.status_code == 415
 
-    upload = UploadFile(filename="review.pdf", file=BytesIO(b"%PDF-1.4\nexample"), headers=Headers({"content-type": "application/pdf"}))
-    record = upload_paper(upload, repo)
+    pdf_bytes = FIXTURE_PDF.read_bytes()
+    upload = UploadFile(filename="review.pdf", file=BytesIO(pdf_bytes), headers=Headers({"content-type": "application/pdf"}))
+    record = upload_paper(upload, repo, processor)
     assert record.full_text_available is True
     assert record.provider == "upload"
+    assert record.processing_status == "processed"
+    assert record.page_count == 2
+    assert record.title == "Known Page Test Paper"
+    assert len(passage_repo.get_for_paper(record.paper_id)) > 0
     assert (tmp_path / "uploads" / Path(record.pdf_url).name).is_file()
     duplicate = upload_paper(
-        UploadFile(filename="review.pdf", file=BytesIO(b"%PDF-1.4\nexample"), headers=Headers({"content-type": "application/pdf"})),
+        UploadFile(filename="review.pdf", file=BytesIO(pdf_bytes), headers=Headers({"content-type": "application/pdf"})),
         repo,
+        processor,
     )
     assert duplicate.paper_id == record.paper_id
     assert len(list_library(repo).papers) == 2
-    assert remove_from_library(item.paper_id, repo).status_code == 204
+    assert remove_from_library(item.paper_id, repo, passage_repo).status_code == 204
     assert len(list_library(repo).papers) == 1
     uploaded_pdf = tmp_path / "uploads" / Path(record.pdf_url).name
-    assert remove_from_library(record.paper_id, repo).status_code == 204
+    assert remove_from_library(record.paper_id, repo, passage_repo).status_code == 204
     assert not uploaded_pdf.exists()
+    assert passage_repo.get_for_paper(record.paper_id) == []
     assert list_library(repo).papers == []
+
+
+def test_upload_with_pdf_signature_but_invalid_structure_reports_processing_error(tmp_path: Path, monkeypatch) -> None:
+    repo = PaperLibrary(tmp_path / "library.json")
+    passage_repo = JSONPassageRepository(tmp_path / "passages.json")
+    upload_dir = tmp_path / "uploads"
+    monkeypatch.setattr(paper_api, "UPLOAD_DIR", upload_dir)
+    processor = PDFDocumentProcessor(repo, passage_repo, upload_dir)
+    upload = UploadFile(filename="broken.pdf", file=BytesIO(b"%PDF-1.4\nnot really a PDF"), headers=Headers({"content-type": "application/pdf"}))
+
+    record = upload_paper(upload, repo, processor)
+    assert record.processing_status == "error"
+    assert record.processing_error
+    assert "could not be opened" in record.processing_error.lower()

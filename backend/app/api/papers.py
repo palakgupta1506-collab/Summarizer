@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
 
@@ -9,11 +10,16 @@ import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse
 
+from app.documents import PDFProcessingError
 from app.library import PaperLibrary
-from app.models import LibraryResponse, Paper, SearchResponse
+from app.embeddings import OpenAIEmbeddingProvider
+from app.models import LibraryResponse, Paper, PassageListResponse, PassageSearchResponse, PassageView, SearchResponse
+from app.passages import JSONPassageRepository, PassageRepository, PostgresPassageRepository
 from app.providers.arxiv import ArxivProvider
 from app.providers.openalex import OpenAlexProvider
 from app.providers.search import PaperSearchService, SearchUnavailable
+from app.processing import PDFDocumentProcessor
+from app.retrieval import HybridSearchService
 
 router = APIRouter(tags=["papers"])
 DATA_DIR = Path(os.getenv("RESEARCH_DATA_DIR", Path(__file__).resolve().parents[2] / "data"))
@@ -29,6 +35,38 @@ def get_search_service():
 
 def get_library() -> PaperLibrary:
     return library
+
+
+@lru_cache(maxsize=4)
+def _passage_repository(database_url: str) -> PassageRepository:
+    if database_url:
+        migrations_dir = Path(__file__).resolve().parents[2] / "migrations"
+        return PostgresPassageRepository(database_url, migrations_dir)
+    return JSONPassageRepository(DATA_DIR / "passages.json")
+
+
+def get_passage_repository() -> PassageRepository:
+    try:
+        return _passage_repository(os.getenv("DATABASE_URL", "").strip())
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Passage storage is unavailable: {exc}") from exc
+
+
+def get_document_processor(
+    repo: PaperLibrary = Depends(get_library),
+    passage_repo: PassageRepository = Depends(get_passage_repository),
+):
+    with httpx.Client(timeout=httpx.Timeout(90.0)) as client:
+        embedder = OpenAIEmbeddingProvider(client) if os.getenv("OPENAI_API_KEY") else None
+        yield PDFDocumentProcessor(repo, passage_repo, UPLOAD_DIR, embedder)
+
+
+def get_hybrid_search_service(
+    passage_repo: PassageRepository = Depends(get_passage_repository),
+):
+    with httpx.Client(timeout=httpx.Timeout(45.0)) as client:
+        embedder = OpenAIEmbeddingProvider(client) if os.getenv("OPENAI_API_KEY") else None
+        yield HybridSearchService(passage_repo, embedder)
 
 
 @router.get("/papers/search", response_model=SearchResponse)
@@ -58,7 +96,11 @@ def add_to_library(paper: Paper, repo: PaperLibrary = Depends(get_library)) -> P
 
 
 @router.delete("/papers/library/{paper_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_from_library(paper_id: str, repo: PaperLibrary = Depends(get_library)) -> Response:
+def remove_from_library(
+    paper_id: str,
+    repo: PaperLibrary = Depends(get_library),
+    passage_repo: PassageRepository = Depends(get_passage_repository),
+) -> Response:
     paper = next((item for item in repo.list() if item.paper_id == paper_id), None)
     if paper is None:
         raise HTTPException(status_code=404, detail="Paper was not found in the research library.")
@@ -69,6 +111,10 @@ def remove_from_library(paper_id: str, repo: PaperLibrary = Depends(get_library)
         uploaded_path = UPLOAD_DIR / filename
         if uploaded_path.parent == UPLOAD_DIR and uploaded_path.is_file():
             uploaded_path.unlink()
+    try:
+        passage_repo.replace_for_paper(paper_id, [])
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Paper was removed but passage cleanup failed: {exc}") from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -76,6 +122,7 @@ def remove_from_library(paper_id: str, repo: PaperLibrary = Depends(get_library)
 def upload_paper(
     file: Annotated[UploadFile, File()],
     repo: PaperLibrary = Depends(get_library),
+    processor: PDFDocumentProcessor = Depends(get_document_processor),
 ) -> Paper:
     filename = Path(file.filename or "paper.pdf").name
     if not filename.lower().endswith(".pdf") or file.content_type not in {"application/pdf", "application/octet-stream"}:
@@ -99,7 +146,45 @@ def upload_paper(
     stored, created = repo.add(paper)
     if not created and str(stored.pdf_url) != str(paper.pdf_url):
         destination.unlink(missing_ok=True)
+    if stored.processing_status == "not_started":
+        stored = processor.process(stored.paper_id)
     return stored
+
+
+@router.post("/papers/library/{paper_id}/process", response_model=Paper)
+def process_library_paper(
+    paper_id: str,
+    processor: PDFDocumentProcessor = Depends(get_document_processor),
+) -> Paper:
+    try:
+        return processor.process(paper_id)
+    except PDFProcessingError as exc:
+        raise HTTPException(status_code=404 if "not found" in str(exc).lower() else 422, detail=str(exc)) from exc
+
+
+@router.get("/papers/library/{paper_id}/passages", response_model=PassageListResponse)
+def list_paper_passages(
+    paper_id: str,
+    repo: PaperLibrary = Depends(get_library),
+    passage_repo: PassageRepository = Depends(get_passage_repository),
+) -> PassageListResponse:
+    if repo.get(paper_id) is None:
+        raise HTTPException(status_code=404, detail="Paper was not found in the research library.")
+    passages = [PassageView(**item.model_dump(exclude={"embedding"})) for item in passage_repo.get_for_paper(paper_id)]
+    return PassageListResponse(paper_id=paper_id, passages=passages)
+
+
+@router.get("/papers/passages/search", response_model=PassageSearchResponse)
+def search_passages(
+    q: Annotated[str, Query(min_length=1, max_length=1000)],
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    repo: PaperLibrary = Depends(get_library),
+    service: HybridSearchService = Depends(get_hybrid_search_service),
+) -> PassageSearchResponse:
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=422, detail="Enter a search phrase.")
+    return service.search(query, repo.list(), limit)
 
 
 @router.get("/papers/uploads/{filename}")
@@ -109,4 +194,4 @@ def get_uploaded_pdf(filename: str) -> FileResponse:
     path = UPLOAD_DIR / filename
     if not path.is_file():
         raise HTTPException(status_code=404, detail="PDF was not found.")
-    return FileResponse(path, media_type="application/pdf", filename=filename)
+    return FileResponse(path, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="{filename}"'})

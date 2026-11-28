@@ -20,6 +20,20 @@ class PaperLibrary:
         with self._lock:
             return self._read()
 
+    def get(self, paper_id: str) -> Paper | None:
+        with self._lock:
+            return next((paper for paper in self._read() if paper.paper_id == paper_id), None)
+
+    def update(self, paper: Paper) -> bool:
+        with self._lock:
+            papers = self._read()
+            for index, existing in enumerate(papers):
+                if existing.paper_id == paper.paper_id:
+                    papers[index] = paper
+                    self._write(papers)
+                    return True
+            return False
+
     def add(self, paper: Paper) -> tuple[Paper, bool]:
         with self._lock:
             papers = self._read()

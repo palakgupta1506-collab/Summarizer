@@ -1,59 +1,43 @@
 # Research Paper Summarizer with Source Links
 
-An evidence-first research assistant for discovering papers, comparing findings, and answering questions with source citations. The first collection focuses on approaches for reducing hallucinations in large language models.
+An evidence-first research assistant for discovering academic papers, collecting PDFs, and searching cited passages. The first research focus is approaches for reducing hallucinations in large language models.
 
 ## Project status
 
-Milestone 1 added the Next.js/TypeScript frontend and FastAPI service. Milestone 2 adds live paper discovery through OpenAlex and arXiv, a locally persisted paper library, and manual PDF uploads. PDF text extraction and AI research answers are later milestones; uploaded files are stored but their contents are not analyzed yet.
+Milestone 1 created the Next.js frontend and FastAPI service. Milestone 2 added live OpenAlex and arXiv discovery, a persistent paper library, and manual PDF uploads. Milestone 3 adds page-aware PDF text extraction, searchable passages, keyword and optional semantic retrieval, and processing status in the interface.
 
 ## Architecture
 
 ```text
-Browser (Next.js / React / TypeScript / Tailwind)
-        | versioned REST API
-FastAPI backend
-   |                   |
-Provider adapters      JSON library + local PDF storage
-  |          |
-OpenAlex    arXiv
+Next.js browser UI → FastAPI routes
+                         ├─ OpenAlex and arXiv provider adapters
+                         ├─ JSON paper library (existing storage)
+                         ├─ local uploaded PDFs → PyMuPDF → page-aware chunks
+                         └─ passage repository: JSON or optional PostgreSQL/pgvector
 ```
 
-Provider adapters normalize native API records into one paper model. A provider-neutral search service merges duplicate records and reports partial outages. The local JSON library is behind a repository class so PostgreSQL can replace it in a later phase. Uploads have server-generated filenames, a 25 MB limit, and a PDF-signature check. Search, saved records, source links, and uploads are separate from later evidence analysis.
+Providers normalize their records into one paper model, so sources such as Crossref can be added later. PDF processing stores physical page numbers and detected section headings with each text chunk. Local JSON remains the default and keeps the existing library working. PostgreSQL/pgvector is an optional passage-store stage; paper metadata remains in JSON for now.
 
 ## Project structure
 
 ```text
-frontend/                 Next.js application
-  src/app/                 Research discovery and library interface
-backend/                  FastAPI application
-  app/api/papers.py        Search, library, upload, and PDF routes
-  app/providers/           OpenAlex, arXiv, and provider-neutral search
-  app/library.py           JSON-backed library repository
-  app/models.py            Normalized paper model
-  tests/                   Mocked API and library tests
-backend/data/              Local library file (created at runtime, Git-ignored)
-backend/uploads/           Local PDF files (created at runtime, Git-ignored)
-docs/architecture.md      Architecture, safeguards, and roadmap
+frontend/src/app/          Research discovery, library, and passage search UI
+backend/app/api/papers.py  Versioned search, library, processing, and PDF routes
+backend/app/providers/     OpenAlex, arXiv, and provider-neutral search
+backend/app/documents.py   PyMuPDF extraction and section-aware chunking
+backend/app/processing.py  PDF processing lifecycle and metadata updates
+backend/app/passages.py    JSON and optional PostgreSQL passage stores
+backend/app/retrieval.py   Keyword, semantic, and hybrid retrieval
+backend/migrations/        Versioned PostgreSQL schema migrations
+backend/tests/             Mocked integrations and known-text PDF fixtures
+backend/data/              Local library and passages (runtime, Git-ignored)
+backend/uploads/           Private uploaded PDFs (runtime, Git-ignored)
+docs/architecture.md       Detailed data flow, choices, and limitations
 ```
 
-## Roadmap
+## Setup and run
 
-1. **Foundation:** dashboard shell, health endpoint, documentation.
-2. **Paper discovery (complete):** OpenAlex/arXiv search, normalized records, deduplication, saved library, manual PDF uploads. Crossref can be added as another provider.
-3. **PDF processing:** PyMuPDF extraction, sections, page-aware passages, and clear full-text versus abstract analysis status.
-4. **Search and storage:** PostgreSQL, full-text search, pgvector, and hybrid retrieval.
-5. **Evidence answers:** modular LLM integration, passage-level citations, verification labels, and insufficient-evidence responses.
-6. **Comparison and quality:** methods/results/limitations comparisons, visible conflicts, and transparent evidence assessment.
-7. **Later capabilities:** background processing, deployment, research gaps, recommendations, exports, and alerts.
-
-## Requirements and configuration
-
-- Frontend: Node.js and npm; Next.js, React, TypeScript, and Tailwind CSS.
-- Backend: Python 3.11+ recommended; FastAPI, Uvicorn, HTTPX, and python-multipart.
-- OpenAlex: set `OPENALEX_API_KEY` in your environment or local `.env` for ongoing use. OpenAlex currently provides a small anonymous testing budget and a free key for regular access. arXiv's public Atom API does not need a key.
-- Do not commit `.env` files, API keys, or downloaded/uploaded papers.
-
-## Run locally
+Requirements: Python 3.11+, Node.js, and npm. Copy `.env.example` to `.env` if you need to configure optional services. Keep secrets and private PDFs out of Git.
 
 In one terminal:
 
@@ -62,7 +46,7 @@ cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-python -m uvicorn app.main:app --reload --port 8000
+python -m uvicorn app.main:app --reload --port 8000 --env-file ..\.env
 ```
 
 In another terminal:
@@ -73,16 +57,30 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:3000. The frontend calls `http://localhost:8000`; set `NEXT_PUBLIC_API_BASE_URL` if the backend uses another address. API documentation is at http://localhost:8000/docs. When using the repository-root `.env` file, start Uvicorn with `--env-file ..\.env` from the `backend` directory so the OpenAlex key is loaded.
+Open http://localhost:3000. The API documentation is at http://localhost:8000/docs. Set `NEXT_PUBLIC_API_BASE_URL` when the backend uses a different address.
 
-Run backend tests with `cd backend; python -m pip install -r requirements-dev.txt; python -m pytest`. These tests use mocked provider responses and do not call live APIs.
+## Configuration
 
-The REST routes are `GET /api/v1/papers/search?q=...`, `GET/POST /api/v1/papers/library`, `DELETE /api/v1/papers/library/{paper_id}`, `POST /api/v1/papers/upload`, and `GET /api/v1/papers/uploads/{filename}`.
+- `OPENALEX_API_KEY` is optional for limited testing and recommended for regular discovery. arXiv does not require a key.
+- `OPENAI_API_KEY` enables real embeddings for semantic search. The default `OPENAI_EMBEDDING_MODEL` is `text-embedding-3-small`. Without a key, keyword search remains available and the UI reports semantic search as unavailable. Passage text and queries are sent to the configured embeddings service when enabled.
+- `DATABASE_URL` is optional. Set it to a PostgreSQL connection string to enable the pgvector passage store. The app applies numbered SQL migrations on startup and requires permission to install PostgreSQL's `vector` extension. Leave it empty for the local JSON passage store. The paper library remains JSON-backed in this milestone.
 
-## Accuracy and current limits
+## Search and PDF behavior
 
-- Search records are provider metadata, not independently verified research findings. Original links and the providers that returned a paper are kept with each record.
-- DOI is the primary duplicate key; normalized title/year are used when DOI is missing. A duplicate from multiple sources keeps provider provenance and prefers a record with a full-text link. Identical uploaded PDFs are deduplicated by a content hash; filenames alone are not treated as proof that two uploads are the same paper.
-- OpenAlex and arXiv can fail independently. Partial results show a warning; failure of all providers returns an error; a successful empty search shows an empty state.
-- “Full text available” means the provider identifies an open PDF/location. The app does not fetch or parse provider PDFs yet. Uploaded PDFs are marked “PDF uploaded · extraction next.”
-- The local JSON library supports one local workspace and is not suitable for concurrent multi-user deployment. PostgreSQL is planned for a later milestone.
+Uploaded PDFs are checked and processed with PyMuPDF. Extractable text is divided into overlapping chunks that retain the paper ID, physical one-based PDF page number, PDF page label when available, section heading when detected, and chunk index. Search results link to the original uploaded PDF at the cited page.
+
+Keyword retrieval uses BM25-style scoring in local JSON storage or PostgreSQL full-text search. When real vectors exist, semantic retrieval is combined with keyword results using reciprocal-rank fusion. No placeholder embeddings are generated. Pages with little extractable text and embedded image content are flagged as possibly scanned. OCR is not implemented; the interface says so and indexes other text pages if available.
+
+Key routes include `GET /api/v1/papers/search?q=...`, `GET/POST /api/v1/papers/library`, `DELETE /api/v1/papers/library/{paper_id}`, `POST /api/v1/papers/upload`, `POST /api/v1/papers/library/{paper_id}/process`, `GET /api/v1/papers/library/{paper_id}/passages`, `GET /api/v1/papers/passages/search?q=...`, and `GET /api/v1/papers/uploads/{filename}`.
+
+## Tests and checks
+
+Run backend tests with `cd backend; python -m pip install -r requirements-dev.txt; python -m pytest`. Tests use known fixture PDFs and mocked OpenAlex, arXiv, and embedding API responses; they do not require live services or PostgreSQL.
+
+## Current limitations
+
+- Discovered papers are not automatically downloaded; users can upload a PDF manually.
+- OCR is not implemented. Scan detection is heuristic, and flagged pages cannot be text-searched.
+- Section detection is heuristic and may miss unusual headings.
+- The paper library and default passage store use local JSON intended for a single workspace, not concurrent multi-user deployment. The optional PostgreSQL passage adapter is staged and needs a configured PostgreSQL server for runtime verification.
+- Semantic search requires API credentials and service availability. On embedding failure, keyword search remains available with a warning.

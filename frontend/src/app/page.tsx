@@ -15,9 +15,30 @@ type Paper = {
   providers: string[];
   full_text_available: boolean;
   uploaded_filename: string | null;
+  processing_status: "not_started" | "processing" | "processed" | "needs_ocr" | "error";
+  processing_error: string | null;
+  page_count: number | null;
+  pages_needing_ocr: number[];
+  document_metadata: Record<string, string>;
+  embedding_status: "not_configured" | "available" | "error";
+  embedding_error: string | null;
 };
 type SearchResponse = { papers: Paper[]; provider_errors: Record<string, string>; providers_searched: string[] };
 type LibraryResponse = { papers: Paper[] };
+type PassageHit = {
+  passage_id: string;
+  paper_id: string;
+  paper_title: string;
+  page_number: number;
+  page_label: string | null;
+  section_heading: string | null;
+  chunk_index: number;
+  text: string;
+  score: number;
+  pdf_url: string | null;
+  source_url: string | null;
+};
+type PassageSearchResponse = { query: string; results: PassageHit[]; semantic_available: boolean; warnings: string[] };
 
 const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
@@ -36,15 +57,20 @@ async function readError(response: Response): Promise<string> {
   }
 }
 
-function PaperCard({ paper, saved, busy, onAdd, onRemove }: {
-  paper: Paper; saved: boolean; busy: boolean; onAdd: () => void; onRemove: () => void;
+function PaperCard({ paper, saved, busy, onAdd, onRemove, onProcess }: {
+  paper: Paper; saved: boolean; busy: boolean; onAdd: () => void; onRemove: () => void; onProcess?: () => void;
 }) {
-  const fullTextLabel = paper.provider === "upload" ? "PDF uploaded · extraction next" : paper.full_text_available ? "Full text available" : "Abstract only";
+  const fullTextLabel = paper.provider === "upload"
+    ? paper.processing_status === "processed" ? `Text extracted · ${paper.page_count ?? 0} pages`
+      : paper.processing_status === "needs_ocr" ? "Some pages need OCR"
+        : paper.processing_status === "error" ? "Processing failed"
+          : paper.processing_status === "processing" ? "Processing PDF…" : "PDF processing pending"
+    : paper.full_text_available ? "Full text available" : "Abstract only";
   return (
     <article className="paper-card">
       <div className="paper-card-top">
         <span className="provider-tag">{paper.provider === "upload" ? "YOUR UPLOAD" : paper.providers.join(" + ").toUpperCase()}</span>
-        <span className={`availability ${paper.full_text_available ? "has-full-text" : "abstract-only"}`}><i />{fullTextLabel}</span>
+        <span className={`availability ${paper.processing_status === "error" || paper.processing_status === "needs_ocr" ? "processing-problem" : paper.full_text_available ? "has-full-text" : "abstract-only"}`}><i />{fullTextLabel}</span>
       </div>
       <h3>{paper.title}</h3>
       <p className="paper-byline">{paper.authors.length ? paper.authors.join(", ") : "Author information unavailable"}{paper.publication_year ? ` · ${paper.publication_year}` : " · Year unavailable"}</p>
@@ -58,8 +84,14 @@ function PaperCard({ paper, saved, busy, onAdd, onRemove }: {
       </div>
       <div className="paper-card-footer">
         <span>{paper.provider === "upload" ? paper.uploaded_filename : `Record: ${paper.provider}`}</span>
-        {saved ? <button className="saved-action" onClick={onRemove} disabled={busy}>{busy ? "Removing…" : "Remove from library"}</button> : <button className="add-paper-button" onClick={onAdd} disabled={busy}>{busy ? "Adding…" : "＋ Add to library"}</button>}
+        <div className="paper-actions">
+          {onProcess && <button className="process-action" onClick={onProcess} disabled={busy}>{busy ? "Processing…" : "Retry processing"}</button>}
+          {saved ? <button className="saved-action" onClick={onRemove} disabled={busy}>{busy ? "Working…" : "Remove from library"}</button> : <button className="add-paper-button" onClick={onAdd} disabled={busy}>{busy ? "Adding…" : "＋ Add to library"}</button>}
+        </div>
       </div>
+      {paper.processing_error && <p className="processing-error" role="status">{paper.processing_error}</p>}
+      {paper.embedding_error && <p className="processing-note" role="status">PDF text is available for keyword search; semantic indexing failed: {paper.embedding_error}</p>}
+      {paper.provider === "upload" && paper.processing_status === "processed" && paper.embedding_status === "not_configured" && <p className="processing-note">Keyword searchable. Configure OPENAI_API_KEY and reprocess to create semantic embeddings.</p>}
     </article>
   );
 }
@@ -76,6 +108,13 @@ export default function Home() {
   const [providerErrors, setProviderErrors] = useState<Record<string, string>>({});
   const [uploadBusy, setUploadBusy] = useState(false);
   const [uploadError, setUploadError] = useState("");
+  const [passageQuery, setPassageQuery] = useState("");
+  const [passageResults, setPassageResults] = useState<PassageHit[]>([]);
+  const [passagesSearched, setPassagesSearched] = useState(false);
+  const [passageSearching, setPassageSearching] = useState(false);
+  const [passageSearchError, setPassageSearchError] = useState("");
+  const [passageWarnings, setPassageWarnings] = useState<string[]>([]);
+  const [semanticAvailable, setSemanticAvailable] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -124,6 +163,32 @@ export default function Home() {
       setLibrary((current) => current.filter((item) => item.paper_id !== paper.paper_id));
     } catch (error) { setLibraryError(error instanceof Error ? error.message : "Could not remove paper."); }
     finally { setBusyId(null); }
+  }
+
+  async function processPaper(paper: Paper) {
+    setBusyId(paper.paper_id);
+    setLibraryError("");
+    try {
+      const response = await fetch(`${apiBase}/api/v1/papers/library/${encodeURIComponent(paper.paper_id)}/process`, { method: "POST" });
+      if (!response.ok) throw new Error(await readError(response));
+      const updated = await response.json() as Paper;
+      setLibrary((current) => current.map((item) => item.paper_id === updated.paper_id ? updated : item));
+    } catch (error) { setLibraryError(error instanceof Error ? error.message : "PDF processing failed."); }
+    finally { setBusyId(null); }
+  }
+
+  async function searchPassages(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmed = passageQuery.trim();
+    if (!trimmed) { setPassageSearchError("Enter words to find in extracted PDF passages."); return; }
+    setPassageSearching(true); setPassagesSearched(true); setPassageSearchError(""); setPassageWarnings([]); setPassageResults([]); setSemanticAvailable(false);
+    try {
+      const response = await fetch(`${apiBase}/api/v1/papers/passages/search?q=${encodeURIComponent(trimmed)}&limit=20`);
+      if (!response.ok) throw new Error(await readError(response));
+      const data = await response.json() as PassageSearchResponse;
+      setPassageResults(data.results); setPassageWarnings(data.warnings); setSemanticAvailable(data.semantic_available);
+    } catch (error) { setPassageSearchError(error instanceof Error ? error.message : "Passage search failed."); }
+    finally { setPassageSearching(false); }
   }
 
   async function uploadPdf(event: React.ChangeEvent<HTMLInputElement>) {
@@ -178,7 +243,27 @@ export default function Home() {
           <section className="library-section" id="library"><div className="section-heading"><div><h2>Your research library</h2><p>Saved source records and PDFs for this workspace.</p></div><span className="library-count">{library.length} SAVED</span></div>
             {libraryError && <div className="inline-error" role="alert">{libraryError}</div>}
             {!libraryError && library.length === 0 && <div className="state-card library-empty"><span className="empty-icon">▤</span><strong>Your library is empty</strong><span>Search academic sources above or upload a PDF to begin collecting papers.</span></div>}
-            <div className="paper-list">{library.map((paper) => <PaperCard key={`library:${paper.paper_id}`} paper={paper} saved busy={busyId === paper.paper_id} onAdd={() => addPaper(paper)} onRemove={() => removePaper(paper)} />)}</div>
+            <div className="paper-list">{library.map((paper) => <PaperCard key={`library:${paper.paper_id}`} paper={paper} saved busy={busyId === paper.paper_id} onAdd={() => addPaper(paper)} onRemove={() => removePaper(paper)} onProcess={paper.provider === "upload" && (paper.processing_status === "error" || paper.processing_status === "not_started") ? () => processPaper(paper) : undefined} />)}</div>
+          </section>
+
+          <section className="passage-section" id="passages"><div className="section-heading"><div><h2>Search extracted passages</h2><p>Find relevant text across processed papers and open each PDF at its cited page.</p></div><span className={`search-mode ${semanticAvailable ? "semantic-on" : "keyword-mode"}`}>{semanticAvailable ? "HYBRID SEARCH" : "KEYWORD SEARCH"}</span></div>
+            <form className="search-card passage-search-card" onSubmit={searchPassages}>
+              <label htmlFor="passage-query">WORDS OR QUESTION</label>
+              <div className="search-row"><span className="search-icon">⌕</span><input id="passage-query" value={passageQuery} onChange={(event) => setPassageQuery(event.target.value)} placeholder="e.g. How did the authors evaluate retrieval accuracy?"/><button className="ask-button" type="submit" disabled={passageSearching}>{passageSearching ? "Searching…" : "Search passages"}<span>⌕</span></button></div>
+            </form>
+            {passageSearching && <div className="state-card passage-state"><span className="loading-dot"/> Searching indexed passages…</div>}
+            {passageSearchError && <div className="state-card error-state passage-state" role="alert"><strong>Passage search failed</strong><span>{passageSearchError}</span></div>}
+            {!passageSearching && passageWarnings.map((warning) => <div className="provider-warning" key={warning}>{warning}</div>)}
+            {!passageSearching && passagesSearched && !passageSearchError && passageResults.length === 0 && <div className="state-card passage-state"><strong>No passages found</strong><span>Upload and process a text-based PDF, then try different words. Scanned pages need OCR, which is not available yet.</span></div>}
+            {!passageSearching && passageResults.length > 0 && <div className="passage-results">{passageResults.map((hit) => {
+              const paper = library.find((item) => item.paper_id === hit.paper_id);
+              const pdfHref = hit.pdf_url ? `${hit.pdf_url.startsWith("http") ? "" : apiBase}${hit.pdf_url}#page=${hit.page_number}` : null;
+              return <article className="passage-hit" key={hit.passage_id}><div className="passage-hit-top"><strong>{hit.paper_title}</strong><span>PDF page {hit.page_number}{hit.page_label && hit.page_label !== String(hit.page_number) ? ` · label ${hit.page_label}` : ""}</span></div>
+                {hit.section_heading && <div className="passage-section-name">{hit.section_heading}</div>}
+                <p>{hit.text}</p>
+                <div className="passage-hit-footer"><span>{paper?.uploaded_filename ?? "Source passage"}</span><div>{hit.source_url && <a href={hit.source_url} target="_blank" rel="noreferrer">Original source ↗</a>}{pdfHref && <a href={pdfHref} target="_blank" rel="noreferrer">Open PDF at page {hit.page_number} ↗</a>}</div></div>
+              </article>;
+            })}</div>}
           </section>
 
           <footer><span>Evidence Desk <span className="footer-dot">·</span> Research, with receipts.</span><span>Source links are preserved with every saved record</span></footer>
